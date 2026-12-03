@@ -1,0 +1,516 @@
+"use strict";
+
+const { WIDTH, ROW, PALETTE, STICKY_COLOR, cardOrder, positions } = require("./layout");
+
+const { uniqueColumns } = require("./schema");
+const { writeName } = require("./names");
+const { formatIndexColumns } = require("./indexes");
+
+function element(parent, tag, cls, text) {
+  const el = parent.ownerDocument.createElement(tag);
+  if (cls) el.className = cls;
+  if (text !== undefined) el.textContent = text;
+  parent.appendChild(el);
+  return el;
+}
+function button(parent, cls, text, title, action) {
+  const el = element(parent, "button", cls, text);
+  el.type = "button"; el.title = title; el.setAttribute("aria-label", title);
+  el.addEventListener("click", e => { e.stopPropagation(); action(e); });
+  return el;
+}
+function svg(parent, tag, attrs = {}) {
+  const el = parent.ownerDocument.createElementNS("http://www.w3.org/2000/svg", tag);
+  for (const [k,v] of Object.entries(attrs)) el.setAttribute(k, v);
+  parent.appendChild(el);
+  return el;
+}
+function fresh(base, names) {
+  if (!names.includes(base)) return base;
+  let n = 2;
+  while (names.includes(base + "_" + n)) n++;
+  return base + "_" + n;
+}
+function gesture(e, move, end, cancel = () => {}) {
+  const target = e.currentTarget;
+  const id = e.pointerId;
+  e.preventDefault();
+  target.setPointerCapture(id);
+  const onMove = ev => { if (ev.pointerId === id) move(ev); };
+  const stop = ev => {
+    if (ev.pointerId !== id) return;
+    target.removeEventListener("pointermove", onMove);
+    target.removeEventListener("pointerup", stop);
+    target.removeEventListener("lostpointercapture", stop);
+    if (ev.type === "pointerup") end(ev);
+    else cancel();
+  };
+  target.addEventListener("pointermove", onMove);
+  target.addEventListener("pointerup", stop);
+  target.addEventListener("lostpointercapture", stop);
+}
+function renderCanvas(root, options) {
+  const { doc, layout, onEdit:save, onOpen, onSource, onUndo, onMenu, focus } = options;
+  const preview = !save;
+  let finishStickyText;
+  function onEdit(op, position, nextFocus) {
+    save(op, position, nextFocus, finishStickyText?.());
+  }
+  const stickyMinHeight = 55;
+  let pos = positions(doc, layout);
+  const layers = new Map(cardOrder(doc, layout.stack).map((key, i) => [key, String(i + 1)]));
+  const cards = new Map(), rows = new Map();
+  const unique = uniqueColumns(doc);
+  for (const ref of doc.refs) if (ref.op === "-") unique.get(ref.from.table).add(ref.from.column);
+  const camera = options.camera || { x: 0, y: 0, z: 1 };
+  root.replaceChildren();
+  const host = element(root, "div", "dbd " + (preview ? "dbd-preview" : "dbd-editor"));
+  host.style.setProperty("--dbd-row-height", ROW + "px");
+  host.style.setProperty("--dbd-sticky-width", WIDTH + "px");
+  host.style.setProperty("--dbd-sticky-height", stickyMinHeight + "px");
+  host.tabIndex = 0;
+  const bar = element(host, "div", "dbd-bar");
+  const icon = element(bar, "span", "dbd-dbicon");
+  icon.setAttribute("aria-hidden", "true");
+  element(bar, "strong", "dbd-filename", options.title);
+  const tail = element(bar, "div", "dbd-actions");
+  if (preview) button(tail, "", "Открыть ↗", "Открыть редактор схемы", onOpen);
+  else {
+    button(tail, "dbd-source", "DBML", "Открыть исходный текст", onSource);
+    button(tail, "", "SQL", "Импорт и экспорт SQL", e => onMenu(e, [
+      ["Импорт SQL…", () => options.onSQL(true)], ["Экспорт SQL…", () => options.onSQL(false)]
+    ]));
+    const undo = button(tail, "", "↶", "Отменить последнее изменение", onUndo);
+    undo.disabled = !options.canUndo;
+    const newNote = button(tail, "", "+ Заметка", "Добавить заметку", () => {
+      const r = viewport.getBoundingClientRect();
+      const center = local(r.left + r.width / 2, r.top + r.height / 2);
+      addSticky({ x:center.x - WIDTH / 2, y:center.y - stickyMinHeight / 2 });
+    });
+    const newTable = button(tail, "dbd-primary", "+ Таблица", "Добавить таблицу", () => addTable(nextPosition()));
+    // Keep the typed text and the toolbar click together in the same edit.
+    for (const control of [newNote, newTable]) control.onpointerdown = e => {
+      if (finishStickyText && e.button === 0) e.preventDefault();
+    };
+  }
+  const viewport = element(host, "div", "dbd-viewport");
+  const world = element(viewport, "div", "dbd-world");
+  const wires = svg(world, "svg", { class: "dbd-wires", width: "1", height: "1", "aria-hidden": "true" });
+  let zoomReadout;
+  function transform() {
+    world.style.transform = "translate(" + camera.x + "px," + camera.y + "px) scale(" + camera.z + ")";
+    if (zoomReadout) zoomReadout.textContent = Math.round(camera.z * 100) + "%";
+  }
+  function local(x, y) {
+    const r = viewport.getBoundingClientRect();
+    return { x: (x - r.left - camera.x) / camera.z, y: (y - r.top - camera.y) / camera.z };
+  }
+  function zoom(z, x, y) {
+    const p = local(x, y), r = viewport.getBoundingClientRect();
+    camera.z = Math.max(0.12, Math.min(2.5, z));
+    camera.x = x - r.left - p.x * camera.z;
+    camera.y = y - r.top - p.y * camera.z;
+    transform();
+  }
+  function fit() {
+    if (!cards.size || !viewport.clientWidth || !viewport.clientHeight) return;
+    const bounds = [...cards].map(([key, card]) => {
+      const p = pos.get(key);
+      return { ...p, right: p.x + card.offsetWidth, bottom: p.y + card.offsetHeight };
+    });
+    const left = Math.min(...bounds.map(p => p.x)), top = Math.min(...bounds.map(p => p.y));
+    const w = Math.max(...bounds.map(p => p.right)) - left;
+    const h = Math.max(...bounds.map(p => p.bottom)) - top;
+    const pad = preview ? 20 : 36;
+    camera.z = Math.max(0.05, Math.min(1, (viewport.clientWidth - pad * 2) / w, (viewport.clientHeight - pad * 2) / h));
+    camera.x = (viewport.clientWidth - w * camera.z) / 2 - left * camera.z;
+    camera.y = (viewport.clientHeight - h * camera.z) / 2 - top * camera.z;
+    transform();
+  }
+  function locate(endpoint, right) {
+    const row = rows.get(endpoint.table).get(endpoint.column), p = pos.get(endpoint.table);
+    return { x: p.x + (right ? cards.get(endpoint.table).offsetWidth : 0), y: p.y + row.offsetTop + ROW / 2 };
+  }
+  function curve(a, b, ar, br) {
+    const d = Math.max(42, Math.min(160, Math.abs(b.x - a.x) * 0.45));
+    return "M " + a.x + " " + a.y + " C " + (a.x + (ar ? d : -d)) + " " + a.y + ", " +
+      (b.x + (br ? d : -d)) + " " + b.y + ", " + b.x + " " + b.y;
+  }
+  function drawWires() {
+    wires.replaceChildren();
+    for (const ref of doc.refs) {
+      const source = pos.get(ref.from.table), target = pos.get(ref.to.table);
+      const stacked = source.x + cards.get(ref.from.table).offsetWidth + 20 > target.x &&
+        target.x + cards.get(ref.to.table).offsetWidth + 20 > source.x;
+      const right = stacked || source.x <= target.x, destRight = stacked || !right;
+      const a = locate(ref.from, right), b = locate(ref.to, destRight);
+      const d = curve(a, b, right, destRight);
+      svg(wires, "path", { d, class: "dbd-wire", stroke: source.color });
+      const one = unique.get(ref.from.table).has(ref.from.column);
+      if (!one) {
+        const tailX = b.x + (destRight ? 8 : -8);
+        const arrow = "M " + tailX + " " + (b.y - 4) + " L " + b.x + " " + b.y + " L " + tailX + " " + (b.y + 4);
+        svg(wires, "path", { d:arrow, class:"dbd-wire dbd-arrow", stroke:source.color });
+      }
+      if (!preview) {
+        const hit = svg(wires, "path", { d, class: "dbd-hit" });
+        const title = svg(hit, "title");
+        title.textContent = (one ? "Один к одному" : "Один ко многим") + " · " + ref.to.table + " → " + ref.from.table;
+        const field = { offset:ref.opSpan[0], table:ref.from.table, column:ref.from.column, targetTable:ref.to.table, targetColumn:ref.to.column };
+        const menu = e => {
+          e.preventDefault(); e.stopPropagation();
+          onMenu(e, [
+            ["Определять по ключам", () => onEdit({kind:"cardinality", ...field, one:false}), null, ref.op !== "-"],
+            ["Задать один к одному (1:1)", () => onEdit({kind:"cardinality", ...field, one:true}), null, ref.op === "-"],
+            ["Удалить связь " + ref.from.column + " → " + ref.to.column, () => onEdit({kind:"unlink", ...field})]
+          ]);
+        };
+        hit.addEventListener("click", menu);
+        hit.addEventListener("contextmenu", menu);
+      }
+    }
+  }
+  function nextPosition() {
+    const p = { x: (40 - camera.x) / camera.z, y: (40 - camera.y) / camera.z };
+    while ([...pos.values()].some(other => Math.abs(other.x - p.x) < 24 && Math.abs(other.y - p.y) < 24)) {
+      p.x += 32; p.y += 40;
+    }
+    return p;
+  }
+  function addSticky(p) {
+    const id = fresh("note", doc.notes.map(note => note.id));
+    onEdit({ kind:"addSticky", noteId:id, title:"", body:"" }, p, { noteId:id });
+  }
+  function addTable(p) {
+    const name = fresh("table", doc.tables.map(t => t.name));
+    onEdit({ kind: "addTable", name }, p, { table: name });
+  }
+  function editable(parent, cls, value, title, commit, auto) {
+    if (preview) return element(parent, "span", cls, value);
+    const label = button(parent, cls + " dbd-label", value, title, start);
+    function start() {
+      if (!label.isConnected || label.hidden) return;
+      const field = cls === "dbd-col" || cls === "dbd-type";
+      // Keep a grid item sized to the actual text while its input is active.
+      if (field) label.classList.add("dbd-measuring");
+      else label.hidden = true;
+      const input = element(parent, "input", cls + " dbd-input");
+      parent.insertBefore(input, label);
+      input.value = value; input.setAttribute("aria-label", title);
+      if (field) input.oninput = () => { label.textContent = input.value; };
+      let done = false;
+      function finish(save) {
+        if (done) return;
+        done = true;
+        const next = input.value.trim();
+        input.remove();
+        label.textContent = value;
+        label.classList.remove("dbd-measuring");
+        label.hidden = false;
+        if (save && next && next !== value) commit(next);
+      }
+      input.onblur = () => finish(true);
+      input.onkeydown = e => {
+        if (e.key === "Enter" || e.key === "Escape") {
+          e.preventDefault(); e.stopPropagation(); finish(e.key === "Enter");
+        }
+      };
+      input.focus(); input.select();
+    }
+    if (auto) queueMicrotask(start);
+    return label;
+  }
+  function enableDrag(handle, card, key, target) {
+    handle.onpointerdown = e => {
+      if (e.button !== 0 || e.target.closest("button,input,textarea")) return;
+      e.stopPropagation();
+      const p = pos.get(key);
+      const x = e.clientX, y = e.clientY;
+      const update = (nx,ny) => {
+        pos.set(key, { ...p, x: nx, y: ny });
+        card.style.left = nx + "px"; card.style.top = ny + "px";
+        if (target.table !== undefined) drawWires();
+      };
+      gesture(e, ev => update(p.x + (ev.clientX - x) / camera.z, p.y + (ev.clientY - y) / camera.z),
+        () => {
+          const next = pos.get(key);
+          if (next.x !== p.x || next.y !== p.y) onEdit({kind:"layout", ...target}, next);
+          else if (finishStickyText) host.focus({ preventScroll:true });
+        }, () => update(p.x,p.y));
+    };
+  }
+  function layerActions(target) {
+    return [
+      ["На передний план", () => onEdit({ kind:"layout", ...target, layer:"front" })],
+      ["На задний план", () => onEdit({ kind:"layout", ...target, layer:"back" })]
+    ];
+  }
+  function bindCardMenu(card, parent, cls, title, getChoices) {
+    const open = e => {
+      e.preventDefault(); e.stopPropagation();
+      const change = finishStickyText?.();
+      if (change) onEdit(change);
+      onMenu(e, getChoices());
+    };
+    card.oncontextmenu = e => { if (!e.target.closest("input,textarea")) open(e); };
+    const control = button(parent, cls, "⋯", title, open);
+    control.onpointerdown = e => {
+      if (finishStickyText && e.button === 0) e.preventDefault();
+    };
+    return control;
+  }
+  function renderCard(t) {
+    const name = t.name, p = pos.get(name);
+    const card = element(world, "section", "dbd-card dbd-table");
+    cards.set(name, card);
+    rows.set(name, new Map());
+    card.style.left = p.x + "px"; card.style.top = p.y + "px";
+    card.style.setProperty("--dbd-accent", p.color);
+    card.dataset.table = name;
+    card.style.zIndex = layers.get("table:" + name);
+    const head = element(card, "div", "dbd-head");
+    element(head, "span", "dbd-grip", "⠿");
+    const heading = element(head, "div", "dbd-heading");
+    editable(heading, "dbd-title", name, "Переименовать таблицу " + name,
+      next => onEdit({ kind: "renameTable", table: name, name: next }), focus?.table === name && !focus.column);
+    if (t.note?.text) element(heading, "div", "dbd-comment dbd-table-comment", t.note.text);
+    if (!preview) {
+      const choices = PALETTE.map((color,i) => [
+        ["Индиго", "Зелёный", "Янтарный", "Сиреневый", "Розовый", "Синий"][i],
+        () => onEdit({ kind: "layout", table: name }, { ...pos.get(name), color }), color]);
+      choices.push(["Комментарий…", () => options.onComment({ table: name }, t.note?.text ?? "")]);
+      choices.push(...layerActions({ table:name }));
+      choices.push(["Удалить таблицу", () => onEdit({ kind: "dropTable", table: name })]);
+      bindCardMenu(card, head, "dbd-menu", "Действия с таблицей " + name, () => choices);
+      enableDrag(head, card, name, { table: name });
+    }
+    for (const col of t.columns) {
+      const row = element(card, "div", "dbd-row");
+      rows.get(name).set(col.name, row);
+      row.dataset.column = col.name;
+      const keys = col.attrs.map(a => a.key);
+      const fk = doc.refs.some(r => r.from.table === name && r.from.column === col.name);
+      const field = { table: name, column: col.name };
+      const badges = element(row, "div", "dbd-constraints");
+      if (keys.includes("pk")) element(badges, "span", "dbd-key", "PK").title = "Первичный ключ";
+      if (fk) element(badges, "span", "dbd-key", "FK").title = "Внешний ключ";
+      if (keys.includes("unique")) element(badges, "span", "dbd-key", "UQ").title = "UNIQUE — уникальное значение";
+      editable(row, "dbd-col", col.name, "Имя колонки " + col.name,
+        next => onEdit({ kind: "renameColumn", ...field, name: next }), focus?.table === name && focus?.column === col.name);
+      editable(row, "dbd-type", col.type, "SQL-тип " + col.name,
+        type => onEdit({ kind: "setType", ...field, type }), false);
+      const required = keys.includes("not null") || keys.includes("increment") || /^(small|big)?serial$/i.test(col.type) || (keys.includes("pk") && !keys.includes("null"));
+      const nullBadge = element(row, "span", required ? "dbd-required" : "dbd-nullable", required ? "NOT NULL" : "NULL");
+      nullBadge.title = required ? "Обязательное поле" : "Допускается значение NULL";
+      if (!preview) {
+        const choices = ["pk", "not null", "unique"].map(key => [
+          key.toUpperCase(), () => onEdit({ kind: "toggle", ...field, key }), null, keys.includes(key)]);
+        choices.push(["Комментарий…", () => options.onComment(field, col.note?.text ?? "")]);
+        const dependent = t.indexes.filter(index => index.columns.includes(col.name)).length;
+        const dropLabel = dependent ? "Удалить колонку и связанные индексы (" + dependent + ")" : "Удалить колонку";
+        choices.push([dropLabel, () => onEdit({ kind: "dropColumn", ...field })]);
+        button(row, "dbd-menu", "⋯", "Свойства колонки " + col.name, e => onMenu(e, choices));
+        for (const side of ["left", "right"]) {
+          const dot = element(row, "span", "dbd-port dbd-" + side);
+          dot.title = "Перетащите к целевой колонке";
+          dot.onpointerdown = e => {
+            if (e.button !== 0) return;
+            e.stopPropagation(); host.classList.add("dbd-linking");
+            const right = side === "right", a = locate(field, right);
+            const path = svg(wires, "path", { class: "dbd-wire dbd-draft", stroke: p.color });
+            const cleanup = () => { path.remove(); host.classList.remove("dbd-linking"); };
+            gesture(e, ev => path.setAttribute("d", curve(a, local(ev.clientX, ev.clientY), right, !right)),
+              ev => {
+                cleanup();
+                const target = host.ownerDocument.elementFromPoint(ev.clientX,ev.clientY)?.closest(".dbd-row");
+                if (!target || !host.contains(target) || target === row) return;
+                onEdit({ kind: "link", ...field, targetTable: target.closest(".dbd-card").dataset.table,
+                  targetColumn: target.dataset.column });
+              }, cleanup);
+          };
+        }
+      }
+      if (col.note?.text) element(row, "div", "dbd-comment dbd-column-comment", col.note.text);
+    }
+    const footer = element(card, "div", "dbd-foot");
+    if (!preview) button(footer, "", "+ Колонка", "Добавить колонку в " + name, () => {
+      const column = fresh("column", t.columns.map(c => c.name));
+      onEdit({ kind: "addColumn", table: name, name: column }, null, { table: name, column });
+    });
+    else element(footer, "span", "", "Колонок: " + t.columns.length);
+    if (!preview && t.columns.length) button(footer, "", "+ Индекс", "Добавить индекс в " + name, () => options.onIndex(t));
+    if (t.indexes.length) {
+      const section = element(card, "div", "dbd-indexes");
+      element(section, "strong", "dbd-index-heading", "Индексы");
+      for (const index of t.indexes) {
+        const row = element(section, "div", "dbd-index-row");
+        if (index.unique) element(row, "span", "dbd-index-ux", "UX").title = "Уникальный индекс";
+        const definition = element(row, "span", "dbd-index-definition");
+        element(definition, "span", "dbd-index-name", writeName(index.name));
+        element(definition, "span", "dbd-index-equals", "=");
+        element(definition, "span", "dbd-index-columns", formatIndexColumns(index));
+        if (!preview) button(row, "dbd-menu", "⋯", "Действия с индексом " + index.name, e => onMenu(e, [
+          ["Изменить индекс…", () => options.onIndex(t, index)],
+          ["Удалить индекс", () => onEdit({ kind:"dropIndex", table:name, previous:index.name })]
+        ]));
+      }
+    }
+  }
+  function renderSticky(note) {
+    const p = pos.get(note);
+    const card = element(world, "section", "dbd-card dbd-sticky");
+    cards.set(note, card);
+    card.dataset.note = note.id;
+    card.style.zIndex = layers.get("note:" + note.id);
+    card.style.left = p.x + "px"; card.style.top = p.y + "px";
+    card.style.setProperty("--dbd-accent", p.color);
+    const focusNote = !preview && focus?.noteId === note.id;
+    const focusTitle = focusNote && focus.field === "title";
+    let head, title;
+    if (note.title || focusTitle) {
+      head = element(card, "div", "dbd-head");
+      title = element(head, "strong", "dbd-sticky-title", note.title);
+    }
+    const body = element(card, "div", "dbd-sticky-body", note.body);
+    if (preview) return;
+
+    function editField(field) {
+      const isTitle = field === "title";
+      const label = isTitle ? title : body;
+      if (!label.isConnected) return;
+      label.textContent = "";
+      const input = element(label, isTitle ? "input" : "textarea", "dbd-sticky-input");
+      input.value = note[field];
+      input.placeholder = isTitle ? "Заголовок заметки" : "Текст заметки";
+      input.setAttribute("aria-label", input.placeholder);
+      if (!isTitle) {
+        input.rows = 1;
+        const resize = () => {
+          input.style.height = "auto";
+          input.style.height = input.scrollHeight + "px";
+        };
+        input.oninput = resize;
+        resize();
+      }
+      function finish() {
+        finishStickyText = null;
+        input.onblur = null;
+        const value = isTitle ? input.value.trim() : input.value;
+        input.remove();
+        label.textContent = value;
+        if (isTitle && !value) {
+          card.appendChild(menuButton);
+          head.remove();
+        }
+        if (value === note[field]) return null;
+        note[field] = value;
+        return { kind:"editSticky", noteId:note.id, title:note.title, body:note.body };
+      }
+      function commit() {
+        const change = finish();
+        if (change) onEdit(change);
+      }
+      input.onblur = commit;
+      input.onkeydown = e => {
+        const accept = e.key === "Enter" && (isTitle || e.metaKey || e.ctrlKey);
+        if (e.isComposing || (!accept && e.key !== "Escape")) return;
+        e.preventDefault(); e.stopPropagation();
+        if (!accept) input.value = note[field];
+        commit();
+        host.focus({ preventScroll:true });
+      };
+      input.focus({ preventScroll:true });
+      if (isTitle) input.select();
+      finishStickyText = finish;
+    }
+    if (focusNote) queueMicrotask(() => editField(focusTitle ? "title" : "body"));
+    const menuButton = bindCardMenu(card, head || card, "dbd-menu dbd-sticky-menu", "Действия с заметкой", () => {
+      const choices = [
+        ["Изменить текст…", () => options.onFocusSticky(note.id)],
+        [note.title ? "Изменить заголовок…" : "Добавить заголовок…", () => options.onFocusSticky(note.id, "title")]
+      ];
+      if (note.title) choices.push(["Убрать заголовок", () => onEdit({
+        kind: "editSticky", noteId: note.id, title: "", body: note.body })]);
+      const colors = [STICKY_COLOR, ...PALETTE];
+      const names = ["Жёлтый", "Индиго", "Зелёный", "Янтарный", "Сиреневый", "Розовый", "Синий"];
+      colors.forEach((color,i) => choices.push([names[i], () => onEdit({ kind: "layout", noteId: note.id },
+        { ...pos.get(note), color }), color]));
+      choices.push(...layerActions({ noteId:note.id }));
+      choices.push(["Удалить заметку", () => onEdit({ kind: "dropSticky", noteId: note.id })]);
+      return choices;
+    });
+    card.ondblclick = e => {
+      if (e.target.closest("button,input,textarea")) return;
+      e.stopPropagation();
+      const change = finishStickyText?.();
+      if (change) onEdit(change);
+      options.onFocusSticky(note.id, e.target.closest(".dbd-head") ? "title" : "body");
+    };
+    enableDrag(card, card, note, {noteId:note.id});
+  }
+  for (const t of doc.tables) renderCard(t);
+  for (const note of doc.notes) renderSticky(note);
+  function arrangeCards() {
+    const sizes = [...cards.values()].map(card => ({ width:card.offsetWidth, height:card.offsetHeight }));
+    pos = positions(doc, layout, sizes);
+    for (const [key, card] of cards) {
+      const p = pos.get(key);
+      card.style.left = p.x + "px"; card.style.top = p.y + "px";
+    }
+    drawWires();
+    if (preview) fit();
+  }
+  arrangeCards(); transform();
+  const ro = new ResizeObserver(arrangeCards);
+  for (const card of cards.values()) ro.observe(card);
+  if (!cards.size) element(viewport, "div", "dbd-empty", preview ? "Открыть пустую схему ↗" : "Дважды щёлкните по холсту, чтобы создать таблицу");
+  if (preview) {
+    viewport.onclick = onOpen;
+    ro.observe(viewport);
+    return () => ro.disconnect();
+  }
+  viewport.oncontextmenu = e => {
+    if (e.target.closest(".dbd-card,.dbd-hit")) return;
+    e.preventDefault(); e.stopPropagation();
+    const p = local(e.clientX, e.clientY);
+    onMenu(e, [["Добавить таблицу", () => addTable(p)], ["Добавить заметку", () => addSticky(p)]]);
+  };
+  viewport.ondblclick = e => {
+    if (!e.target.closest(".dbd-card,.dbd-hit")) addTable(local(e.clientX,e.clientY));
+  };
+  viewport.onpointerdown = e => {
+    if (![0,1].includes(e.button) || e.target.closest(".dbd-card,.dbd-hit")) return;
+    host.focus();
+    const x = e.clientX, y = e.clientY, cx = camera.x, cy = camera.y;
+    gesture(e, ev => { camera.x = cx + ev.clientX - x; camera.y = cy + ev.clientY - y; transform(); }, () => {});
+  };
+  viewport.addEventListener("wheel", e => {
+    e.preventDefault();
+    if (e.shiftKey) { camera.x -= e.deltaY; transform(); }
+    else zoom(camera.z * Math.exp(-e.deltaY * 0.002), e.clientX, e.clientY);
+  }, { passive: false });
+  const tools = element(host, "div", "dbd-tools");
+  function step(factor) {
+    const r = viewport.getBoundingClientRect();
+    zoom(camera.z * factor, r.left + r.width / 2, r.top + r.height / 2);
+  }
+  button(tools, "", "−", "Уменьшить", () => step(0.8));
+  zoomReadout = element(tools, "span", "", "");
+  button(tools, "", "+", "Увеличить", () => step(1.25));
+  button(tools, "", "Вписать", "Вписать схему в окно", fit);
+  button(tools, "dbd-dots-toggle", "Точки", "Показывать сетку и точки привязки", options.onToggleDots);
+  transform();
+  host.onkeydown = e => {
+    if (!e.target.closest("input,textarea") && (e.ctrlKey || e.metaKey) && e.code === "KeyZ" && !e.shiftKey) {
+      e.preventDefault(); e.stopPropagation(); onUndo();
+    }
+  };
+  if (options.initial) fit();
+  if (!focus && (options.initial || !host.ownerDocument.activeElement || host.ownerDocument.activeElement === host.ownerDocument.body)) {
+    host.focus({ preventScroll: true });
+  }
+  return () => ro.disconnect();
+}
+
+module.exports = { renderCanvas, element, button };
+

@@ -1,0 +1,25 @@
+{
+  "version": 1,
+  "tables": {
+    "users": {
+      "x": 30,
+      "y": 45,
+      "color": "#576dd1"
+    },
+    "orders": {
+      "x": 405,
+      "y": 45,
+      "color": "#318775"
+    },
+    "order_items": {
+      "x": 780,
+      "y": 90,
+      "color": "#9665ad"
+    },
+    "products": {
+      "x": 405,
+      "y": 340,
+      "color": "#a46935"
+    }
+  }
+}
