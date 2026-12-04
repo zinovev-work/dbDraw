@@ -666,6 +666,15 @@ const { readWires, editWires } = require("./wires");
 const PALETTE = ["#576dd1", "#318775", "#a46935", "#9665ad", "#b25766", "#4683af"];
 const STICKY_COLOR = "#cfaa32";
 const WIDTH = 272, HEAD = 46, ROW = 32, FOOT = 33;
+const DEFAULT_LIMITS = { columns: 10, indexes: 5 };
+function readLimits(value = {}) {
+  if (!value || typeof value !== "object" || Array.isArray(value)) throw Error("Неверные свойства холста.");
+  const limits = { columns: value.columns ?? DEFAULT_LIMITS.columns, indexes: value.indexes ?? DEFAULT_LIMITS.indexes };
+  if (!Object.values(limits).every(n => Number.isSafeInteger(n) && n > 0)) {
+    throw Error("Укажите целое число больше нуля для каждого лимита.");
+  }
+  return limits;
+}
 function readPositions(group) {
   if (!group || typeof group !== "object" || Array.isArray(group)) throw Error("Неверный формат координат.");
   const result = Object.create(null);
@@ -682,7 +691,8 @@ function decodeLayout(raw) {
   if (data?.version !== 1) throw Error("Неизвестный формат файла раскладки.");
   const stack = data.stack ?? [];
   if (!Array.isArray(stack) || !stack.every(key => typeof key === "string")) throw Error("Неверный порядок карточек.");
-  return { tables: readPositions(data.tables), notes: readPositions(data.notes ?? {}), stack, wires:readWires(data.wires) };
+  return { tables: readPositions(data.tables), notes: readPositions(data.notes ?? {}), stack,
+    wires:readWires(data.wires), limits:readLimits(data.limits) };
 }
 // Back to front. Objects added in the Markdown source appear above the saved cards.
 function cardOrder(doc, stack) {
@@ -711,7 +721,11 @@ function layoutChange(raw, doc, op, position) {
   const key = (sticky ? "note:" : "table:") + name;
   const wires = editWires(groups.wires, op);
   const wiresChanged = wires !== groups.wires;
-  if (op.kind === "layout" && op.layer) {
+  if (op.kind === "layout" && op.limits) {
+    const limits = readLimits(op.limits);
+    if (limits.columns === groups.limits.columns && limits.indexes === groups.limits.indexes) return raw;
+    groups.limits = limits;
+  } else if (op.kind === "layout" && op.layer) {
     const order = cardOrder(doc, groups.stack);
     const i = order.indexOf(key);
     const front = op.layer === "front";
@@ -744,9 +758,10 @@ function layoutChange(raw, doc, op, position) {
   if (Object.keys(groups.notes).length) data.notes = groups.notes;
   if (groups.stack.length) data.stack = groups.stack;
   if (wires.length) data.wires = wires;
+  if (groups.limits.columns !== DEFAULT_LIMITS.columns || groups.limits.indexes !== DEFAULT_LIMITS.indexes) data.limits = groups.limits;
   return JSON.stringify(data, null, 2) + "\n";
 }
-module.exports = { WIDTH, HEAD, ROW, FOOT, PALETTE, STICKY_COLOR, decodeLayout, cardOrder, positions, layoutChange };
+module.exports = { WIDTH, HEAD, ROW, FOOT, PALETTE, STICKY_COLOR, readLimits, decodeLayout, cardOrder, positions, layoutChange };
 
 
 };
@@ -863,7 +878,7 @@ function gesture(e, move, end, cancel = () => {}) {
   target.addEventListener("lostpointercapture", stop);
 }
 function renderCanvas(root, options) {
-  const { doc, layout, onEdit:save, onOpen, onSource, onUndo, onMenu, focus } = options;
+  const { doc, layout, onEdit:save, onOpen, onSource, onUndo, onMenu, focus, scroll } = options;
   const preview = !save;
   let finishStickyText;
   function onEdit(op, position, nextFocus) {
@@ -873,6 +888,7 @@ function renderCanvas(root, options) {
   let pos = positions(doc, layout);
   const layers = new Map(cardOrder(doc, layout.stack).map((key, i) => [key, String(i + 1)]));
   const cards = new Map(), rows = new Map();
+  const scrollLists = [];
   const unique = uniqueColumns(doc);
   const explicitUnique = new Set(doc.refs.filter(ref => ref.op === "-").map(ref => JSON.stringify([ref.from.table, ref.from.column])));
   const primary = new Map(doc.tables.map(t => {
@@ -902,6 +918,11 @@ function renderCanvas(root, options) {
   if (preview) button(tail, "", "Открыть ↗", "Открыть редактор схемы", onOpen);
   else {
     button(tail, "dbd-source", "DBML", "Открыть исходный текст", onSource);
+    const properties = button(tail, "", "Свойства", "Свойства холста", () => {
+      const change = finishStickyText?.();
+      if (change) onEdit(change);
+      options.onProperties(onEdit);
+    });
     button(tail, "", "SQL", "Импорт и экспорт SQL", e => onMenu(e, [
       ["Импорт SQL…", () => options.onSQL(true)], ["Экспорт SQL…", () => options.onSQL(false)]
     ]));
@@ -914,7 +935,7 @@ function renderCanvas(root, options) {
     });
     const newTable = button(tail, "dbd-primary", "+ Таблица", "Добавить таблицу", () => addTable(nextPosition()));
     // Keep the typed text and the toolbar click together in the same edit.
-    for (const control of [newNote, newTable]) control.onpointerdown = e => {
+    for (const control of [newNote, newTable, properties]) control.onpointerdown = e => {
       if (finishStickyText && e.button === 0) e.preventDefault();
     };
   }
@@ -960,9 +981,15 @@ function renderCanvas(root, options) {
   }
   function locate(endpoint, right) {
     const row = rows.get(endpoint.table).get(endpoint.column), p = pos.get(endpoint.table);
-    return { x: p.x + (right ? cards.get(endpoint.table).offsetWidth : 0), y: p.y + row.offsetTop + ROW / 2 };
+    const card = cards.get(endpoint.table), list = row.parentElement;
+    let y = row.offsetTop + ROW / 2;
+    if (list !== card) {
+      y = list.offsetTop + Math.max(0, Math.min(list.clientHeight, y - list.scrollTop));
+    }
+    return { x: p.x + (right ? card.offsetWidth : 0), y: p.y + y };
   }
   function drawWires() {
+    const draft = wires.querySelector(".dbd-draft");
     wires.replaceChildren();
     for (const {ref, settings, child, parent, one} of relations) {
       const source = pos.get(ref.from.table), target = pos.get(ref.to.table);
@@ -1040,6 +1067,7 @@ function renderCanvas(root, options) {
       hit.addEventListener("click", menu);
       hit.addEventListener("contextmenu", menu);
     }
+    if (draft) wires.appendChild(draft);
   }
   function nextPosition() {
     const p = { x: (40 - camera.x) / camera.z, y: (40 - camera.y) / camera.z };
@@ -1130,6 +1158,16 @@ function renderCanvas(root, options) {
     };
     return control;
   }
+  function scrollList(parent, cls, count, limit, table, label) {
+    if (count <= limit) return parent;
+    const list = element(parent, "div", cls + " dbd-scroll-list");
+    list.tabIndex = 0;
+    list.setAttribute("role", "region");
+    list.setAttribute("aria-label", label + " · " + table);
+    list.addEventListener("wheel", e => { if (!e.ctrlKey && !e.metaKey) e.stopPropagation(); });
+    scrollLists.push({ list, limit, key:JSON.stringify([table, cls]) });
+    return list;
+  }
   function renderCard(t) {
     const name = t.name, p = pos.get(name);
     const card = element(world, "section", "dbd-card dbd-table");
@@ -1155,8 +1193,13 @@ function renderCanvas(root, options) {
       bindCardMenu(card, head, "dbd-menu", "Действия с таблицей " + name, () => choices);
       enableDrag(head, card, name, { table: name });
     }
+    const columns = scrollList(card, "dbd-column-list", t.columns.length, layout.limits.columns, name, "Колонки");
+    if (columns !== card) {
+      card.classList.add("dbd-scroll-columns");
+      columns.addEventListener("scroll", drawWires);
+    }
     for (const col of t.columns) {
-      const row = element(card, "div", "dbd-row");
+      const row = element(columns, "div", "dbd-row");
       rows.get(name).set(col.name, row);
       row.dataset.column = col.name;
       const keys = col.attrs.map(a => a.key);
@@ -1213,8 +1256,9 @@ function renderCanvas(root, options) {
     if (t.indexes.length) {
       const section = element(card, "div", "dbd-indexes");
       element(section, "strong", "dbd-index-heading", "Индексы");
+      const indexes = scrollList(section, "dbd-index-list", t.indexes.length, layout.limits.indexes, name, "Индексы");
       for (const index of t.indexes) {
-        const row = element(section, "div", "dbd-index-row");
+        const row = element(indexes, "div", "dbd-index-row");
         if (index.unique) element(row, "span", "dbd-index-ux", "UX").title = "Уникальный индекс";
         const definition = element(row, "span", "dbd-index-definition");
         element(definition, "span", "dbd-index-name", writeName(index.name));
@@ -1322,6 +1366,11 @@ function renderCanvas(root, options) {
   for (const t of doc.tables) renderCard(t);
   for (const note of doc.notes) renderSticky(note);
   function arrangeCards() {
+    for (const { list, limit } of scrollLists) {
+      const last = list.children[limit - 1];
+      const height = last.offsetTop + last.offsetHeight;
+      if (list.style.maxHeight !== height + "px") list.style.maxHeight = height + "px";
+    }
     const sizes = [...cards.values()].map(card => ({ width:card.offsetWidth, height:card.offsetHeight }));
     pos = positions(doc, layout, sizes);
     for (const [key, card] of cards) {
@@ -1334,11 +1383,27 @@ function renderCanvas(root, options) {
   arrangeCards(); transform();
   const ro = new ResizeObserver(arrangeCards);
   for (const card of cards.values()) ro.observe(card);
+  for (const { list, key, limit } of scrollLists) {
+    list.scrollTop = scroll?.get(key) ?? 0;
+    for (let i = 0; i < limit; i++) ro.observe(list.children[i]);
+  }
+  if (focus?.column) {
+    const row = rows.get(focus.table)?.get(focus.column);
+    const list = row?.closest(".dbd-column-list");
+    if (list && row.offsetTop + ROW > list.scrollTop + list.clientHeight) {
+      list.scrollTop = row.offsetTop + ROW - list.clientHeight;
+    }
+  }
+  if (scrollLists.length) drawWires();
+  function dispose() {
+    ro.disconnect();
+    for (const { list, key } of scrollLists) scroll?.set(key, list.scrollTop);
+  }
   if (!cards.size) element(viewport, "div", "dbd-empty", preview ? "Открыть пустую схему ↗" : "Дважды щёлкните по холсту, чтобы создать таблицу");
   if (preview) {
     viewport.onclick = onOpen;
     ro.observe(viewport);
-    return () => ro.disconnect();
+    return dispose;
   }
   viewport.oncontextmenu = e => {
     if (e.target.closest(".dbd-card,.dbd-hit")) return;
@@ -1380,7 +1445,7 @@ function renderCanvas(root, options) {
   if (!focus && (options.initial || !host.ownerDocument.activeElement || host.ownerDocument.activeElement === host.ownerDocument.body)) {
     host.focus({ preventScroll: true });
   }
-  return () => ro.disconnect();
+  return dispose;
 }
 
 module.exports = { renderCanvas, element, button };
@@ -1996,7 +2061,7 @@ dbdrawModules["./plugin"] = (module, require) => {
 
 const { Plugin, ItemView, Modal, Notice, Menu, MarkdownRenderChild, MarkdownView, TFile, TFolder, normalizePath, addIcon, removeIcon } = require("obsidian");
 const { parseNote } = require("./schema");
-const { decodeLayout } = require("./layout");
+const { decodeLayout, readLimits } = require("./layout");
 const { renderCanvas, element, button } = require("./canvas");
 const { layoutPath, readPair, derive, same, writePair } = require("./storage");
 const { formatIndex, parseIndexInput, validateIndex } = require("./indexes");
@@ -2098,15 +2163,47 @@ class IndexDialog extends Modal {
   }
 }
 
+class CanvasPropertiesDialog extends Modal {
+  constructor(app, limits, save) {
+    super(app);
+    this.limits = limits; this.save = save;
+  }
+  onOpen() {
+    this.setTitle("Свойства холста");
+    const form = element(this.contentEl, "form", "dbd-form");
+    const count = (label, value) => {
+      const input = element(element(form, "label", "", label), "input");
+      input.type = "number"; input.min = "1"; input.step = "1"; input.required = true;
+      input.value = String(value);
+      return input;
+    };
+    const columns = count("Максимум видимых колонок", this.limits.columns);
+    const indexes = count("Максимум видимых индексов", this.limits.indexes);
+    const message = element(form, "div", "dbd-message");
+    message.setAttribute("role", "alert");
+    element(form, "button", "mod-cta", "Сохранить").type = "submit";
+    form.onsubmit = e => {
+      e.preventDefault();
+      try {
+        this.save(readLimits({ columns:Number(columns.value), indexes:Number(indexes.value) }));
+        this.close();
+      } catch (error) { message.textContent = error.message; }
+    };
+    columns.focus();
+  }
+}
+
 class Surface {
   constructor(plugin, el, preview) {
     this.plugin = plugin; this.el = el; this.preview = preview;
     this.history = []; this.revision = 0; this.camera = { x: 0, y: 0, z: 1 };
+    this.scroll = new Map();
   }
   attach(path) {
     if (path !== this.path) {
       this.history = []; this.snapshot = null;
       this.camera = { x: 0, y: 0, z: 1 };
+      this.scroll = new Map();
     }
     this.path = path;
     this.plugin.surfaces.add(this);
@@ -2136,12 +2233,18 @@ class Surface {
       this.dispose?.();
       // A blur and the following click can both belong to this render before the first write finishes.
       let editBase = snap;
-      this.dispose = renderCanvas(this.el, { doc, layout, camera: this.camera, title: file.basename, initial, focus,
+      this.dispose = renderCanvas(this.el, { doc, layout, camera: this.camera, scroll: this.scroll, title: file.basename, initial, focus,
         canUndo: !!this.history.length, onUndo: () => this.undo(),
         onToggleDots: () => this.plugin.toggleDots(),
         onOpen: () => this.plugin.openDiagram(file), onSource: () => this.plugin.source(file, doc.block.open.n),
         onEdit: this.preview ? null : (op, p, f, stickyText) => {
           editBase = this.edit(op, p, f, editBase, stickyText);
+        },
+        onProperties: save => {
+          const path = file.path;
+          new CanvasPropertiesDialog(this.plugin.app, layout.limits, limits => {
+            if (this.path === path && this.plugin.surfaces.has(this)) save({ kind:"layout", limits });
+          }).open();
         },
         onFocusSticky: (noteId, field) => {
           const path = file.path;

@@ -56,6 +56,28 @@
 }
 .dbd-preview .dbd-table { grid-template-columns: var(--dbd-field-columns) 4px; }
 .dbd-table > * { grid-column: 1 / -1; }
+.dbd .dbd-scroll-list {
+  position: relative;
+  overflow-y: scroll;
+  overscroll-behavior: contain;
+  scrollbar-width: auto;
+  scrollbar-color: auto;
+}
+.dbd .dbd-scroll-list::-webkit-scrollbar { display: block; width: 10px; }
+.dbd .dbd-scroll-list::-webkit-scrollbar-track {
+  background: color-mix(in srgb, var(--dbd-sub) 14%, var(--dbd-card));
+  border-radius: 5px;
+}
+.dbd .dbd-scroll-list::-webkit-scrollbar-thumb {
+  background: color-mix(in srgb, var(--dbd-sub) 70%, var(--dbd-card));
+  border: 2px solid transparent;
+  background-clip: padding-box;
+  border-radius: 5px;
+}
+.dbd-column-list { display: grid; grid-template-columns: subgrid; align-content: start; }
+.dbd-column-list > .dbd-row { grid-column: 1 / -1; }
+.dbd-table.dbd-scroll-columns { --dbd-field-columns: 14px max-content minmax(max-content, 1fr) minmax(86px, max-content) minmax(52px, max-content); }
+.dbd-editor .dbd-table.dbd-scroll-columns { grid-template-columns: var(--dbd-field-columns) 21px 14px; }
 .dbd-table .dbd-comment, .dbd-table .dbd-indexes { contain: inline-size; }
 .dbd-table .dbd-heading { flex-basis: auto; }
 .dbd-row { position: relative; display: grid; grid-template-columns: subgrid; grid-template-rows: var(--dbd-row-height); align-items: center; gap: 0 3px; padding: 0; border-bottom: 1px solid var(--dbd-border); }
@@ -82,10 +104,13 @@
 .dbd-port { position: absolute; top: calc(var(--dbd-row-height) / 2); transform: translateY(-50%); height: 13px; width: 13px; border-radius: 50%; border: 2px solid var(--dbd-card); background: var(--dbd-accent); opacity: 0; cursor: crosshair; z-index: 2; }
 .dbd-left { left: -7px; }
 .dbd-right { right: -7px; }
+.dbd-column-list .dbd-left { left: 0; }
+.dbd-column-list .dbd-right { right: 0; }
 .dbd-row:hover .dbd-port, .dbd-linking .dbd-port { opacity: 1; }
 .dbd-foot { height: 33px; display: flex; align-items: center; padding: 0 12px; color: var(--dbd-sub); font-size: 11px; }
 .dbd-foot button { color: var(--dbd-sub); font-size: 11px; height: 23px; padding: 0 4px; }
 .dbd-indexes { margin: 0 8px 8px; padding: 6px; display: grid; gap: 4px; border-radius: 6px; background: color-mix(in srgb, var(--dbd-sub) 10%, var(--dbd-card)); }
+.dbd-index-list { display: grid; gap: 4px; align-content: start; }
 .dbd-index-heading { color: var(--dbd-sub); font-size: 11px; line-height: 16px; }
 .dbd-index-row { display: flex; align-items: baseline; gap: 4px; border-radius: 4px; padding: 4px 6px; background: var(--dbd-card); }
 .dbd-index-definition { min-width: 0; overflow-wrap: anywhere; font-size: 13px; line-height: 1.45; }

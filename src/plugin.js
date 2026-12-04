@@ -2,7 +2,7 @@
 
 const { Plugin, ItemView, Modal, Notice, Menu, MarkdownRenderChild, MarkdownView, TFile, TFolder, normalizePath, addIcon, removeIcon } = require("obsidian");
 const { parseNote } = require("./schema");
-const { decodeLayout } = require("./layout");
+const { decodeLayout, readLimits } = require("./layout");
 const { renderCanvas, element, button } = require("./canvas");
 const { layoutPath, readPair, derive, same, writePair } = require("./storage");
 const { formatIndex, parseIndexInput, validateIndex } = require("./indexes");
@@ -104,15 +104,47 @@ class IndexDialog extends Modal {
   }
 }
 
+class CanvasPropertiesDialog extends Modal {
+  constructor(app, limits, save) {
+    super(app);
+    this.limits = limits; this.save = save;
+  }
+  onOpen() {
+    this.setTitle("Свойства холста");
+    const form = element(this.contentEl, "form", "dbd-form");
+    const count = (label, value) => {
+      const input = element(element(form, "label", "", label), "input");
+      input.type = "number"; input.min = "1"; input.step = "1"; input.required = true;
+      input.value = String(value);
+      return input;
+    };
+    const columns = count("Максимум видимых колонок", this.limits.columns);
+    const indexes = count("Максимум видимых индексов", this.limits.indexes);
+    const message = element(form, "div", "dbd-message");
+    message.setAttribute("role", "alert");
+    element(form, "button", "mod-cta", "Сохранить").type = "submit";
+    form.onsubmit = e => {
+      e.preventDefault();
+      try {
+        this.save(readLimits({ columns:Number(columns.value), indexes:Number(indexes.value) }));
+        this.close();
+      } catch (error) { message.textContent = error.message; }
+    };
+    columns.focus();
+  }
+}
+
 class Surface {
   constructor(plugin, el, preview) {
     this.plugin = plugin; this.el = el; this.preview = preview;
     this.history = []; this.revision = 0; this.camera = { x: 0, y: 0, z: 1 };
+    this.scroll = new Map();
   }
   attach(path) {
     if (path !== this.path) {
       this.history = []; this.snapshot = null;
       this.camera = { x: 0, y: 0, z: 1 };
+      this.scroll = new Map();
     }
     this.path = path;
     this.plugin.surfaces.add(this);
@@ -142,12 +174,18 @@ class Surface {
       this.dispose?.();
       // A blur and the following click can both belong to this render before the first write finishes.
       let editBase = snap;
-      this.dispose = renderCanvas(this.el, { doc, layout, camera: this.camera, title: file.basename, initial, focus,
+      this.dispose = renderCanvas(this.el, { doc, layout, camera: this.camera, scroll: this.scroll, title: file.basename, initial, focus,
         canUndo: !!this.history.length, onUndo: () => this.undo(),
         onToggleDots: () => this.plugin.toggleDots(),
         onOpen: () => this.plugin.openDiagram(file), onSource: () => this.plugin.source(file, doc.block.open.n),
         onEdit: this.preview ? null : (op, p, f, stickyText) => {
           editBase = this.edit(op, p, f, editBase, stickyText);
+        },
+        onProperties: save => {
+          const path = file.path;
+          new CanvasPropertiesDialog(this.plugin.app, layout.limits, limits => {
+            if (this.path === path && this.plugin.surfaces.has(this)) save({ kind:"layout", limits });
+          }).open();
         },
         onFocusSticky: (noteId, field) => {
           const path = file.path;

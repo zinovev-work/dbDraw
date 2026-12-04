@@ -77,3 +77,20 @@ test("note write failure rolls back layout and preserves the source", async t =>
   assert.deepEqual(await readPair(v,f),before);
 });
 
+
+test("canvas limits default for older layouts and survive other layout edits", () => {
+  const { decodeLayout } = require("../src/layout");
+  const text = "~~~dbml\nTable users {\n  id bigint [pk]\n}\n~~~\n";
+  const initial = { text, raw:null };
+  assert.deepEqual(decodeLayout(initial.raw).limits, { columns:10, indexes:5 });
+  const edit = limits => ({ kind:"layout", limits });
+  const limits = { columns:12, indexes:3 };
+  const custom = derive(initial, edit(limits));
+  assert.equal(custom.text, text);
+  const moved = derive(custom, { kind:"layout", table:"users" }, { x:48, y:48 });
+  assert.deepEqual(decodeLayout(moved.raw).limits, limits);
+  assert.deepEqual(derive(moved, edit(limits)), moved);
+  const reset = derive(moved, edit({ columns:10, indexes:5 }));
+  assert.equal(Object.hasOwn(JSON.parse(reset.raw), "limits"), false);
+  assert.throws(() => derive(initial, edit({ columns:0, indexes:2 })), /больше нуля/);
+});
