@@ -1,5 +1,7 @@
 "use strict";
 
+const { readWires, editWires } = require("./wires");
+
 const PALETTE = ["#576dd1", "#318775", "#a46935", "#9665ad", "#b25766", "#4683af"];
 const STICKY_COLOR = "#cfaa32";
 const WIDTH = 272, HEAD = 46, ROW = 32, FOOT = 33;
@@ -19,7 +21,7 @@ function decodeLayout(raw) {
   if (data?.version !== 1) throw Error("Неизвестный формат файла раскладки.");
   const stack = data.stack ?? [];
   if (!Array.isArray(stack) || !stack.every(key => typeof key === "string")) throw Error("Неверный порядок карточек.");
-  return { tables: readPositions(data.tables), notes: readPositions(data.notes ?? {}), stack };
+  return { tables: readPositions(data.tables), notes: readPositions(data.notes ?? {}), stack, wires:readWires(data.wires) };
 }
 // Back to front. Objects added in the Markdown source appear above the saved cards.
 function cardOrder(doc, stack) {
@@ -46,6 +48,8 @@ function layoutChange(raw, doc, op, position) {
   const layout = sticky ? groups.notes : groups.tables;
   const name = op.noteId ?? (op.kind === "addTable" ? op.name : op.table);
   const key = (sticky ? "note:" : "table:") + name;
+  const wires = editWires(groups.wires, op);
+  const wiresChanged = wires !== groups.wires;
   if (op.kind === "layout" && op.layer) {
     const order = cardOrder(doc, groups.stack);
     const i = order.indexOf(key);
@@ -57,16 +61,16 @@ function layoutChange(raw, doc, op, position) {
     groups.stack = order;
   } else if (op.kind === "renameTable" && op.name !== op.table) {
     const old = layout[op.table];
-    if (!old && !groups.stack.includes(key)) return raw;
+    if (!old && !groups.stack.includes(key) && !wiresChanged) return raw;
     if (old) { delete layout[op.table]; layout[op.name] = old; }
     if (groups.stack.length) groups.stack = cardOrder(doc, groups.stack).map(k => k === key ? "table:" + op.name : k);
   } else if (op.kind === "dropTable" || op.kind === "dropSticky") {
-    if (!Object.hasOwn(layout, name) && !groups.stack.includes(key)) return raw;
+    if (!Object.hasOwn(layout, name) && !groups.stack.includes(key) && !wiresChanged) return raw;
     delete layout[name];
     groups.stack = groups.stack.filter(k => k !== key);
   } else {
     const addToStack = groups.stack.length && (op.kind === "addTable" || op.kind === "addSticky");
-    if (!position && !addToStack) return raw;
+    if (!position && !addToStack && !wiresChanged) return raw;
     if (addToStack) groups.stack = [...cardOrder(doc, groups.stack), key];
     if (position) {
       const item = sticky ? doc.notes.find(n => n.id === name) : name;
@@ -78,6 +82,7 @@ function layoutChange(raw, doc, op, position) {
   const data = { version: 1, tables: groups.tables };
   if (Object.keys(groups.notes).length) data.notes = groups.notes;
   if (groups.stack.length) data.stack = groups.stack;
+  if (wires.length) data.wires = wires;
   return JSON.stringify(data, null, 2) + "\n";
 }
 module.exports = { WIDTH, HEAD, ROW, FOOT, PALETTE, STICKY_COLOR, decodeLayout, cardOrder, positions, layoutChange };

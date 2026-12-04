@@ -1,6 +1,7 @@
 "use strict";
 
-const { parseNote, writeName, validType } = require("./schema");
+const { parseNote, writeName, validType, uniqueColumns } = require("./schema");
+const { inferredReverse, sameWire } = require("./wires");
 const { editSticky } = require("./stickies");
 
 const { indexDBML, indexInsertion, validateIndex } = require("./indexes");
@@ -121,10 +122,13 @@ function applyEdit(doc, op) {
       break;
     }
     case "link": {
-      if (refs.some(r => r.from.table === table.name && r.from.column === col.name &&
-          r.to.table === op.targetTable && r.to.column === op.targetColumn)) throw Error("Такая связь уже есть.");
-      insert(doc.block.close.start, "Ref: " + writeName(table.name) + "." + writeName(col.name) + " > " +
-        writeName(op.targetTable) + "." + writeName(op.targetColumn) + eol);
+      let from = { table:table.name, column:col.name };
+      let to = { table:op.targetTable, column:op.targetColumn };
+      if (!tables.find(t => t.name === to.table)?.columns.some(c => c.name === to.column)) throw Error("Нет целевой колонки.");
+      if (inferredReverse({from,to}, uniqueColumns(doc))) [from,to] = [to,from];
+      if (refs.some(r => sameWire(r,{from,to}) || sameWire(r,{from:to,to:from}))) throw Error("Такая связь уже есть.");
+      insert(doc.block.close.start, "Ref: " + writeName(from.table) + "." + writeName(from.column) + " > " +
+        writeName(to.table) + "." + writeName(to.column) + eol);
       break;
     }
     case "cardinality":
@@ -133,20 +137,21 @@ function applyEdit(doc, op) {
         r.to.table === op.targetTable && r.to.column === op.targetColumn);
       if (!ref) throw Error("Связь была изменена.");
       if (op.kind === "unlink") { removeRef(ref); break; }
-      if ((ref.op === "-") === op.one) break;
+      const leftWasFK = ref.op === ">" || (ref.op === "-" && !!ref.attr);
+      const leftIsFK = leftWasFK !== !!op.reverse;
+      const sign = op.one ? "-" : (leftIsFK ? ">" : "<");
       const endpoint = p => writeName(p.table) + "." + writeName(p.column);
-      if (ref.attr && ref.op === "<") {
-        // An inline one-to-one always declares its own column as the FK.
+      const child = op.reverse ? ref.to : ref.from, parent = op.reverse ? ref.from : ref.to;
+      if (op.one && ref.attr && !leftIsFK) {
         removeRef(ref);
-        insert(doc.block.close.start, "Ref: " + endpoint(ref.to) + " - " + endpoint(ref.from) + eol);
+        insert(doc.block.close.start, "Ref: " + endpoint(parent) + " - " + endpoint(child) + eol);
       } else {
-        if (!ref.attr && ref.op === ">") {
-          // In a standalone one-to-one, DBML places the FK on the right.
+        if (op.one && !ref.attr && leftIsFK) {
           const from = [ref.from.tableSpan[0], ref.from.colSpan[1]];
           const to = [ref.to.tableSpan[0], ref.to.colSpan[1]];
           put(from, text.slice(...to)); put(to, text.slice(...from));
         }
-        put(ref.opSpan, op.one ? "-" : (ref.attr ? ">" : "<"));
+        if (ref.op !== sign) put(ref.opSpan, sign);
       }
       break;
     }

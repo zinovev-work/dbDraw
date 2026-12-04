@@ -2,6 +2,7 @@
 
 const { WIDTH, ROW, PALETTE, STICKY_COLOR, cardOrder, positions } = require("./layout");
 
+const { inferredReverse, sameWire, wirePath } = require("./wires");
 const { uniqueColumns } = require("./schema");
 const { writeName } = require("./names");
 const { formatIndexColumns } = require("./indexes");
@@ -61,7 +62,19 @@ function renderCanvas(root, options) {
   const layers = new Map(cardOrder(doc, layout.stack).map((key, i) => [key, String(i + 1)]));
   const cards = new Map(), rows = new Map();
   const unique = uniqueColumns(doc);
-  for (const ref of doc.refs) if (ref.op === "-") unique.get(ref.from.table).add(ref.from.column);
+  const explicitUnique = new Set(doc.refs.filter(ref => ref.op === "-").map(ref => JSON.stringify([ref.from.table, ref.from.column])));
+  const primary = new Map(doc.tables.map(t => {
+    const pk = t.columns.filter(c => c.attrs.some(a => a.key === "pk"));
+    return [t.name, pk.length === 1 ? pk[0].name : null];
+  }));
+  const relations = doc.refs.map(ref => {
+    const settings = layout.wires.find(w => sameWire(w,ref));
+    const reverse = ref.op !== "-" && !settings?.many && inferredReverse(ref,unique);
+    const child = reverse ? ref.to : ref.from, parent = reverse ? ref.from : ref.to;
+    const childUnique = unique.get(child.table).has(child.column) || explicitUnique.has(JSON.stringify([child.table, child.column]));
+    const one = ref.op === "-" || (!settings?.many && childUnique);
+    return { ref, settings, child, parent, one };
+  });
   const camera = options.camera || { x: 0, y: 0, z: 1 };
   root.replaceChildren();
   const host = element(root, "div", "dbd " + (preview ? "dbd-preview" : "dbd-editor"));
@@ -118,6 +131,12 @@ function renderCanvas(root, options) {
       const p = pos.get(key);
       return { ...p, right: p.x + card.offsetWidth, bottom: p.y + card.offsetHeight };
     });
+    for (const { settings } of relations) {
+      if (settings?.via) {
+        const { x,y } = settings.via;
+        bounds.push({ x, y, right:x, bottom:y });
+      }
+    }
     const left = Math.min(...bounds.map(p => p.x)), top = Math.min(...bounds.map(p => p.y));
     const w = Math.max(...bounds.map(p => p.right)) - left;
     const h = Math.max(...bounds.map(p => p.bottom)) - top;
@@ -131,43 +150,83 @@ function renderCanvas(root, options) {
     const row = rows.get(endpoint.table).get(endpoint.column), p = pos.get(endpoint.table);
     return { x: p.x + (right ? cards.get(endpoint.table).offsetWidth : 0), y: p.y + row.offsetTop + ROW / 2 };
   }
-  function curve(a, b, ar, br) {
-    const d = Math.max(42, Math.min(160, Math.abs(b.x - a.x) * 0.45));
-    return "M " + a.x + " " + a.y + " C " + (a.x + (ar ? d : -d)) + " " + a.y + ", " +
-      (b.x + (br ? d : -d)) + " " + b.y + ", " + b.x + " " + b.y;
-  }
   function drawWires() {
     wires.replaceChildren();
-    for (const ref of doc.refs) {
+    for (const {ref, settings, child, parent, one} of relations) {
       const source = pos.get(ref.from.table), target = pos.get(ref.to.table);
       const stacked = source.x + cards.get(ref.from.table).offsetWidth + 20 > target.x &&
         target.x + cards.get(ref.to.table).offsetWidth + 20 > source.x;
-      const right = stacked || source.x <= target.x, destRight = stacked || !right;
-      const a = locate(ref.from, right), b = locate(ref.to, destRight);
-      const d = curve(a, b, right, destRight);
-      svg(wires, "path", { d, class: "dbd-wire", stroke: source.color });
-      const one = unique.get(ref.from.table).has(ref.from.column);
-      if (!one) {
-        const tailX = b.x + (destRight ? 8 : -8);
-        const arrow = "M " + tailX + " " + (b.y - 4) + " L " + b.x + " " + b.y + " L " + tailX + " " + (b.y + 4);
-        svg(wires, "path", { d:arrow, class:"dbd-wire dbd-arrow", stroke:source.color });
+      const autoRight = stacked || source.x <= target.x;
+      const autoDestRight = stacked || !autoRight;
+      const side = (via, x, table, fallback) => {
+        if (!via || (via.x >= x && via.x <= x + cards.get(table).offsetWidth)) return fallback;
+        return via.x > x;
+      };
+      const line = svg(wires, "path", { class:"dbd-wire", stroke:source.color });
+      const arrow = one ? null : svg(wires, "path", { class:"dbd-wire dbd-arrow", stroke:source.color });
+      const hit = preview ? null : svg(wires, "path", { class:"dbd-hit" });
+      function updatePath(via) {
+        const right = side(via, source.x, ref.from.table, autoRight);
+        const destRight = side(via, target.x, ref.to.table, autoDestRight);
+        const a = locate(ref.from, right), b = locate(ref.to, destRight);
+        const d = wirePath(a,b,right,destRight,via);
+        line.setAttribute("d",d);
+        hit?.setAttribute("d",d);
+        if (!arrow) return;
+        const atStart = child === ref.from;
+        const tip = atStart ? a : b;
+        const tailX = tip.x + ((atStart ? right : destRight) ? 8 : -8);
+        arrow.setAttribute("d", "M " + tailX + " " + (tip.y - 4) + " L " + tip.x + " " + tip.y + " L " + tailX + " " + (tip.y + 4));
       }
-      if (!preview) {
-        const hit = svg(wires, "path", { d, class: "dbd-hit" });
-        const title = svg(hit, "title");
-        title.textContent = (one ? "Один к одному" : "Один ко многим") + " · " + ref.to.table + " → " + ref.from.table;
-        const field = { offset:ref.opSpan[0], table:ref.from.table, column:ref.from.column, targetTable:ref.to.table, targetColumn:ref.to.column };
-        const menu = e => {
-          e.preventDefault(); e.stopPropagation();
-          onMenu(e, [
-            ["Определять по ключам", () => onEdit({kind:"cardinality", ...field, one:false}), null, ref.op !== "-"],
-            ["Задать один к одному (1:1)", () => onEdit({kind:"cardinality", ...field, one:true}), null, ref.op === "-"],
-            ["Удалить связь " + ref.from.column + " → " + ref.to.column, () => onEdit({kind:"unlink", ...field})]
-          ]);
-        };
-        hit.addEventListener("click", menu);
-        hit.addEventListener("contextmenu", menu);
-      }
+      updatePath(settings?.via);
+      if (preview) continue;
+      const label = p => p.table + "." + p.column;
+      svg(hit,"title").textContent = (one ? "Один к одному" : "Один ко многим") + " · " + label(parent) + " → " +
+        label(child) + "\nПотяните линию, чтобы изменить изгиб";
+      const field = { table:ref.from.table, column:ref.from.column, targetTable:ref.to.table, targetColumn:ref.to.column };
+      const mode = (props) => onEdit({ kind:"cardinality", ...field, offset:ref.opSpan[0], ...props });
+      let dragged = false;
+      hit.addEventListener("pointerdown", e => {
+        if (e.button !== 0) return;
+        e.stopPropagation();
+        dragged = false;
+        const startX = e.clientX, startY = e.clientY;
+        gesture(e, ev => {
+          if (!dragged && Math.hypot(ev.clientX-startX, ev.clientY-startY) < 4) return;
+          dragged = true;
+          updatePath(local(ev.clientX,ev.clientY));
+        }, ev => {
+          if (dragged) {
+            const p = local(ev.clientX,ev.clientY);
+            onEdit({ kind:"route", ...field, via:{ x:Math.round(p.x), y:Math.round(p.y) } });
+          }
+        }, () => updatePath(settings?.via));
+      });
+      const menu = e => {
+        e.preventDefault(); e.stopPropagation();
+        if (e.type === "click" && dragged) { dragged = false; return; }
+        const autoReverse = inferredReverse(ref,unique);
+        const choices = [
+          ["Определять по ключам", () => mode({one:false,reverse:autoReverse}), null, ref.op !== "-" && !settings?.many],
+          ["Задать один к одному (1:1)", () => mode({one:true,reverse:child === ref.to}), null, ref.op === "-"]
+        ];
+        const pkFrom = primary.get(ref.from.table) === ref.from.column;
+        const pkTo = primary.get(ref.to.table) === ref.to.column;
+        const candidates = pkFrom !== pkTo ? [pkFrom ? ref.to : ref.from] : [ref.from,ref.to];
+        for (const end of candidates) {
+          let side = "";
+          if (candidates.length > 1 && source.x !== target.x) {
+            side = (end === ref.from) === (source.x < target.x) ? "слева, " : "справа, ";
+          }
+          choices.push(["Один ко многим (1:N) · многие " + side + label(end),
+            () => mode({one:false,many:true,reverse:end === ref.to}), null, !!settings?.many && end === ref.from]);
+        }
+        if (settings?.via) choices.push(["Сбросить изгиб", () => onEdit({kind:"route", ...field, via:null})]);
+        choices.push(["Удалить связь " + label(ref.from) + " → " + label(ref.to), () => onEdit({kind:"unlink", ...field, offset:ref.opSpan[0]})]);
+        onMenu(e, choices);
+      };
+      hit.addEventListener("click", menu);
+      hit.addEventListener("contextmenu", menu);
     }
   }
   function nextPosition() {
@@ -289,7 +348,7 @@ function renderCanvas(root, options) {
       rows.get(name).set(col.name, row);
       row.dataset.column = col.name;
       const keys = col.attrs.map(a => a.key);
-      const fk = doc.refs.some(r => r.from.table === name && r.from.column === col.name);
+      const fk = relations.some(r => r.child.table === name && r.child.column === col.name);
       const field = { table: name, column: col.name };
       const badges = element(row, "div", "dbd-constraints");
       if (keys.includes("pk")) element(badges, "span", "dbd-key", "PK").title = "Первичный ключ";
@@ -319,7 +378,7 @@ function renderCanvas(root, options) {
             const right = side === "right", a = locate(field, right);
             const path = svg(wires, "path", { class: "dbd-wire dbd-draft", stroke: p.color });
             const cleanup = () => { path.remove(); host.classList.remove("dbd-linking"); };
-            gesture(e, ev => path.setAttribute("d", curve(a, local(ev.clientX, ev.clientY), right, !right)),
+            gesture(e, ev => path.setAttribute("d", wirePath(a, local(ev.clientX, ev.clientY), right, !right)),
               ev => {
                 cleanup();
                 const target = host.ownerDocument.elementFromPoint(ev.clientX,ev.clientY)?.closest(".dbd-row");

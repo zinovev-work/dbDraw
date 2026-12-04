@@ -14,7 +14,7 @@ async function readPair(vault, file) {
 function derive(before, op, position) {
   const doc = parseNote(before.text);
   const raw = layoutChange(before.raw, doc, op, position);
-  const text = op.kind === "layout" ? before.text : applyEdit(doc, op);
+  const text = (op.kind === "layout" || op.kind === "route") ? before.text : applyEdit(doc, op);
   return { text, raw };
 }
 function same(a,b) { return a.text === b.text && a.raw === b.raw; }

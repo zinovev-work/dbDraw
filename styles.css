@@ -26,7 +26,8 @@
 .dbd-world { position: absolute; left: 0; top: 0; transform-origin: 0 0; }
 .dbd-wires { position: absolute; top: 0; left: 0; overflow: visible; pointer-events: none; }
 .dbd-wire { fill: none; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; }
-.dbd-hit { fill: none; stroke: transparent; stroke-width: 12; pointer-events: stroke; cursor: pointer; }
+.dbd-hit { fill: none; stroke: transparent; stroke-width: 12; pointer-events: stroke; cursor: grab; }
+.dbd-hit:active { cursor: grabbing; }
 .dbd-draft { stroke-dasharray: 5 3; }
 .dbd-card { position: absolute; width: 272px; border-radius: 10px; background: var(--dbd-card); box-shadow: 0 3px 9px #18254412, 0 0 0 1px var(--dbd-border); margin: 0; padding: 0; }
 .dbd-head { min-height: 46px; display: flex; align-items: center; gap: 4px; padding: 0 8px; border-radius: 10px 10px 0 0; background: color-mix(in srgb, var(--dbd-accent) 13%, var(--dbd-card)); border-top: 3px solid var(--dbd-accent); border-bottom: 1px solid var(--dbd-border); cursor: grab; }
