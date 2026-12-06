@@ -1,7 +1,7 @@
 {
   "id": "dbdraw",
   "name": "dbDraw",
-  "version": "0.1.17",
+  "version": "0.1.18",
   "minAppVersion": "1.6.0",
   "description": "Проектирование схем БД в Markdown: визуальный редактор DBML с локальным хранением раскладки.",
   "author": "dbDraw contributors",

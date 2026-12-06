@@ -4,6 +4,10 @@ const { readWires, editWires } = require("./wires");
 
 const PALETTE = ["#576dd1", "#318775", "#a46935", "#9665ad", "#b25766", "#4683af"];
 const STICKY_COLOR = "#cfaa32";
+const DARK_PALETTE = ["#8a99ce", "#679d90", "#bf9677", "#ae90bf", "#c38b98", "#81a4c3"];
+const darkAccents = new Map(PALETTE.map((color, i) => [color, DARK_PALETTE[i]]));
+darkAccents.set(STICKY_COLOR, "#b6a260");
+const accentColor = (color, dark) => dark ? darkAccents.get(color.toLowerCase()) ?? color : color;
 const WIDTH = 272, HEAD = 46, ROW = 32, FOOT = 33;
 const DEFAULT_LIMITS = { columns: 10, indexes: 5 };
 function readLimits(value = {}) {
@@ -100,5 +104,5 @@ function layoutChange(raw, doc, op, position) {
   if (groups.limits.columns !== DEFAULT_LIMITS.columns || groups.limits.indexes !== DEFAULT_LIMITS.indexes) data.limits = groups.limits;
   return JSON.stringify(data, null, 2) + "\n";
 }
-module.exports = { WIDTH, HEAD, ROW, FOOT, PALETTE, STICKY_COLOR, readLimits, decodeLayout, cardOrder, positions, layoutChange };
+module.exports = { WIDTH, HEAD, ROW, FOOT, PALETTE, STICKY_COLOR, accentColor, readLimits, decodeLayout, cardOrder, positions, layoutChange };
 

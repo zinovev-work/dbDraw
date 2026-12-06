@@ -8,6 +8,8 @@ const { layoutPath, readPair, derive, same, writePair } = require("./storage");
 const { formatIndex, parseIndexInput, validateIndex } = require("./indexes");
 const { writeName } = require("./names");
 const { SqlDialog } = require("./sql-dialog");
+const { snapshotData } = require("./snapshot-desktop");
+const { saveFile } = require("./save-file");
 const VIEW = "dbdraw-editor";
 const DB_ICON = "dbdraw-monogram";
 const DOTS_KEY = "dbdraw-show-dots";
@@ -143,6 +145,7 @@ class Surface {
   attach(path) {
     if (path !== this.path) {
       this.history = []; this.snapshot = null;
+      this.snapshotView = null;
       this.camera = { x: 0, y: 0, z: 1 };
       this.scroll = new Map();
     }
@@ -175,6 +178,8 @@ class Surface {
       // A blur and the following click can both belong to this render before the first write finishes.
       let editBase = snap;
       this.dispose = renderCanvas(this.el, { doc, layout, camera: this.camera, scroll: this.scroll, title: file.basename, initial, focus,
+        setSnapshotView: read => { this.snapshotView = read; },
+        onSnapshot: format => this.exportSnapshot(format),
         canUndo: !!this.history.length, onUndo: () => this.undo(),
         onToggleDots: () => this.plugin.toggleDots(),
         onOpen: () => this.plugin.openDiagram(file), onSource: () => this.plugin.source(file, doc.block.open.n),
@@ -230,6 +235,7 @@ class Surface {
     } catch (err) {
       if (id !== this.revision) return;
       this.snapshot = null;
+      this.snapshotView = null;
       this.dispose?.(); this.el.replaceChildren();
       const box = element(this.el, "div", "dbd-error");
       element(box, "strong", "", "Не удалось открыть схему");
@@ -237,6 +243,23 @@ class Surface {
       if (file) button(box, "", "Открыть исходный текст", "Открыть исходный текст",
         () => this.plugin.source(file, err.line || 1));
     }
+  }
+  async exportSnapshot(format) {
+    const path = this.path;
+    try {
+      await this.plugin.queue;
+      const file = this.plugin.app.vault.getAbstractFileByPath(path);
+      if (!(file instanceof TFile) || this.path !== path || !this.plugin.surfaces.has(this)) return;
+      await this.refresh();
+      const view = this.snapshotView?.();
+      if (!view || this.path !== path) return;
+      const data = await snapshotData(view.doc,view.layout,view.host,view,format);
+      const now = new Date();
+      const date = [now.getFullYear(), now.getMonth()+1, now.getDate()].map(n => String(n).padStart(2,"0")).join("-");
+      const suggested = path.replace(/\.md$/i,"") + "-" + date + "." + format;
+      const saved = await saveFile(this.plugin.app,view.host.ownerDocument.defaultView,suggested,format,data);
+      if (saved) new Notice(format.toUpperCase() + " сохранён: " + saved);
+    } catch (error) { new Notice("Не удалось экспортировать схему. " + error.message); }
   }
   edit(op, position, focus, before = this.snapshot, stickyText) {
     const path = this.path;
@@ -322,6 +345,18 @@ module.exports = class DbDraw extends Plugin {
     const createDiagram = () => new NameDialog(this).open();
     this.addRibbonIcon(DB_ICON, "dbDraw: Создать схему БД", createDiagram);
     this.addCommand({ id: "create", name: "Создать схему БД", callback: createDiagram });
+    for (const format of ["png","svg"]) this.addCommand({
+      id:"export-" + format, name:"Экспортировать " + format.toUpperCase(),
+      checkCallback: checking => {
+        const view = this.app.workspace.getActiveViewOfType(DiagramView);
+        const note = this.app.workspace.getActiveViewOfType(MarkdownView);
+        const surface = view?.surface ?? [...this.surfaces].find(s =>
+          s.preview && note?.file?.path === s.path && note.contentEl.contains(s.el));
+        if (!surface?.snapshotView) return false;
+        if (!checking) surface.exportSnapshot(format);
+        return true;
+      }
+    });
     this.addCommand({ id: "open", name: "Открыть схему текущей заметки", checkCallback: checking => {
       const file = this.app.workspace.getActiveFile();
       if (file?.extension !== "md") return false;

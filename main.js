@@ -4,6 +4,8 @@ const dbdrawModules = Object.create(null);
 dbdrawModules["./wires"] = (module, require) => {
 "use strict";
 
+const { uniqueColumns } = require("./schema");
+
 const sameEnd = (a,b) => a.table === b.table && a.column === b.column;
 const plainEnd = p => ({ table:p.table, column:p.column });
 const sameWire = (a,b) => sameEnd(a.from,b.from) && sameEnd(a.to,b.to);
@@ -65,7 +67,37 @@ function wirePath(a, b, ar, br, via) {
   return start + segment(a,via,startSign*first,-tangent) + segment(via,b,tangent,endSign*last);
 }
 
-module.exports = { readWires, editWires, sameWire, inferredReverse, wirePath };
+function relationViews(doc, layout) {
+  const unique = uniqueColumns(doc);
+  const explicitUnique = new Set(doc.refs.filter(ref => ref.op === "-").map(ref => JSON.stringify([ref.from.table, ref.from.column])));
+  return doc.refs.map(ref => {
+    const settings = layout.wires.find(w => sameWire(w,ref));
+    const reverse = ref.op !== "-" && !settings?.many && inferredReverse(ref,unique);
+    const child = reverse ? ref.to : ref.from, parent = reverse ? ref.from : ref.to;
+    const childUnique = unique.get(child.table).has(child.column) || explicitUnique.has(JSON.stringify([child.table, child.column]));
+    const one = ref.op === "-" || (!settings?.many && childUnique);
+    return { ref, settings, child, parent, one };
+  });
+}
+
+function wireGeometry(from, to, fromY, toY, via, arrowAtStart) {
+  const stacked = from.x + from.width + 20 > to.x && to.x + to.width + 20 > from.x;
+  const autoRight = stacked || from.x <= to.x;
+  const side = (card, fallback) => {
+    if (!via || (via.x >= card.x && via.x <= card.x + card.width)) return fallback;
+    return via.x > card.x;
+  };
+  const right = side(from, autoRight), destRight = side(to, stacked || !autoRight);
+  const a = { x:from.x + (right ? from.width : 0), y:fromY };
+  const b = { x:to.x + (destRight ? to.width : 0), y:toY };
+  const path = wirePath(a,b,right,destRight,via);
+  if (arrowAtStart === null) return { path };
+  const tip = arrowAtStart ? a : b;
+  const tailX = tip.x + ((arrowAtStart ? right : destRight) ? 8 : -8);
+  return { path, tip:`M ${tailX} ${tip.y - 4} L ${tip.x} ${tip.y} L ${tailX} ${tip.y + 4}` };
+}
+
+module.exports = { readWires, editWires, sameWire, inferredReverse, relationViews, wirePath, wireGeometry };
 
 };
 dbdrawModules["./names"] = (module, require) => {
@@ -665,6 +697,10 @@ const { readWires, editWires } = require("./wires");
 
 const PALETTE = ["#576dd1", "#318775", "#a46935", "#9665ad", "#b25766", "#4683af"];
 const STICKY_COLOR = "#cfaa32";
+const DARK_PALETTE = ["#8a99ce", "#679d90", "#bf9677", "#ae90bf", "#c38b98", "#81a4c3"];
+const darkAccents = new Map(PALETTE.map((color, i) => [color, DARK_PALETTE[i]]));
+darkAccents.set(STICKY_COLOR, "#b6a260");
+const accentColor = (color, dark) => dark ? darkAccents.get(color.toLowerCase()) ?? color : color;
 const WIDTH = 272, HEAD = 46, ROW = 32, FOOT = 33;
 const DEFAULT_LIMITS = { columns: 10, indexes: 5 };
 function readLimits(value = {}) {
@@ -761,7 +797,7 @@ function layoutChange(raw, doc, op, position) {
   if (groups.limits.columns !== DEFAULT_LIMITS.columns || groups.limits.indexes !== DEFAULT_LIMITS.indexes) data.limits = groups.limits;
   return JSON.stringify(data, null, 2) + "\n";
 }
-module.exports = { WIDTH, HEAD, ROW, FOOT, PALETTE, STICKY_COLOR, readLimits, decodeLayout, cardOrder, positions, layoutChange };
+module.exports = { WIDTH, HEAD, ROW, FOOT, PALETTE, STICKY_COLOR, accentColor, readLimits, decodeLayout, cardOrder, positions, layoutChange };
 
 
 };
@@ -827,9 +863,9 @@ module.exports = { layoutPath, readPair, derive, same, writePair };
 dbdrawModules["./canvas"] = (module, require) => {
 "use strict";
 
-const { WIDTH, ROW, PALETTE, STICKY_COLOR, cardOrder, positions } = require("./layout");
+const { WIDTH, ROW, PALETTE, STICKY_COLOR, accentColor, cardOrder, positions } = require("./layout");
 
-const { inferredReverse, sameWire, wirePath } = require("./wires");
+const { inferredReverse, relationViews, wireGeometry, wirePath } = require("./wires");
 const { uniqueColumns } = require("./schema");
 const { writeName } = require("./names");
 const { formatIndexColumns } = require("./indexes");
@@ -851,6 +887,11 @@ function svg(parent, tag, attrs = {}) {
   const el = parent.ownerDocument.createElementNS("http://www.w3.org/2000/svg", tag);
   for (const [k,v] of Object.entries(attrs)) el.setAttribute(k, v);
   parent.appendChild(el);
+  return el;
+}
+function setAccent(el, color) {
+  el.style.setProperty("--dbd-accent-light",color);
+  el.style.setProperty("--dbd-accent-dark",accentColor(color,true));
   return el;
 }
 function fresh(base, names) {
@@ -889,20 +930,12 @@ function renderCanvas(root, options) {
   const layers = new Map(cardOrder(doc, layout.stack).map((key, i) => [key, String(i + 1)]));
   const cards = new Map(), rows = new Map();
   const scrollLists = [];
-  const unique = uniqueColumns(doc);
-  const explicitUnique = new Set(doc.refs.filter(ref => ref.op === "-").map(ref => JSON.stringify([ref.from.table, ref.from.column])));
   const primary = new Map(doc.tables.map(t => {
     const pk = t.columns.filter(c => c.attrs.some(a => a.key === "pk"));
     return [t.name, pk.length === 1 ? pk[0].name : null];
   }));
-  const relations = doc.refs.map(ref => {
-    const settings = layout.wires.find(w => sameWire(w,ref));
-    const reverse = ref.op !== "-" && !settings?.many && inferredReverse(ref,unique);
-    const child = reverse ? ref.to : ref.from, parent = reverse ? ref.from : ref.to;
-    const childUnique = unique.get(child.table).has(child.column) || explicitUnique.has(JSON.stringify([child.table, child.column]));
-    const one = ref.op === "-" || (!settings?.many && childUnique);
-    return { ref, settings, child, parent, one };
-  });
+  const relations = relationViews(doc, layout);
+  const uniqueKeys = uniqueColumns(doc);
   const camera = options.camera || { x: 0, y: 0, z: 1 };
   root.replaceChildren();
   const host = element(root, "div", "dbd " + (preview ? "dbd-preview" : "dbd-editor"));
@@ -992,30 +1025,19 @@ function renderCanvas(root, options) {
     const draft = wires.querySelector(".dbd-draft");
     wires.replaceChildren();
     for (const {ref, settings, child, parent, one} of relations) {
-      const source = pos.get(ref.from.table), target = pos.get(ref.to.table);
-      const stacked = source.x + cards.get(ref.from.table).offsetWidth + 20 > target.x &&
-        target.x + cards.get(ref.to.table).offsetWidth + 20 > source.x;
-      const autoRight = stacked || source.x <= target.x;
-      const autoDestRight = stacked || !autoRight;
-      const side = (via, x, table, fallback) => {
-        if (!via || (via.x >= x && via.x <= x + cards.get(table).offsetWidth)) return fallback;
-        return via.x > x;
-      };
-      const line = svg(wires, "path", { class:"dbd-wire", stroke:source.color });
-      const arrow = one ? null : svg(wires, "path", { class:"dbd-wire dbd-arrow", stroke:source.color });
+      const source = pos.get(ref.from.table);
+      const target = pos.get(ref.to.table);
+      const from = { ...source, width:cards.get(ref.from.table).offsetWidth };
+      const to = { ...target, width:cards.get(ref.to.table).offsetWidth };
+      const line = setAccent(svg(wires, "path", { class:"dbd-wire" }),source.color);
+      const arrow = one ? null : setAccent(svg(wires, "path", { class:"dbd-wire dbd-arrow" }),source.color);
       const hit = preview ? null : svg(wires, "path", { class:"dbd-hit" });
       function updatePath(via) {
-        const right = side(via, source.x, ref.from.table, autoRight);
-        const destRight = side(via, target.x, ref.to.table, autoDestRight);
-        const a = locate(ref.from, right), b = locate(ref.to, destRight);
-        const d = wirePath(a,b,right,destRight,via);
-        line.setAttribute("d",d);
-        hit?.setAttribute("d",d);
-        if (!arrow) return;
-        const atStart = child === ref.from;
-        const tip = atStart ? a : b;
-        const tailX = tip.x + ((atStart ? right : destRight) ? 8 : -8);
-        arrow.setAttribute("d", "M " + tailX + " " + (tip.y - 4) + " L " + tip.x + " " + tip.y + " L " + tailX + " " + (tip.y + 4));
+        const { path, tip } = wireGeometry(from, to, locate(ref.from, false).y, locate(ref.to, false).y,
+          via, one ? null : child === ref.from);
+        line.setAttribute("d", path);
+        hit?.setAttribute("d", path);
+        if (arrow) arrow.setAttribute("d", tip);
       }
       updatePath(settings?.via);
       if (preview) continue;
@@ -1044,7 +1066,7 @@ function renderCanvas(root, options) {
       const menu = e => {
         e.preventDefault(); e.stopPropagation();
         if (e.type === "click" && dragged) { dragged = false; return; }
-        const autoReverse = inferredReverse(ref,unique);
+        const autoReverse = inferredReverse(ref, uniqueKeys);
         const choices = [
           ["Определять по ключам", () => mode({one:false,reverse:autoReverse}), null, ref.op !== "-" && !settings?.many],
           ["Задать один к одному (1:1)", () => mode({one:true,reverse:child === ref.to}), null, ref.op === "-"]
@@ -1174,7 +1196,7 @@ function renderCanvas(root, options) {
     cards.set(name, card);
     rows.set(name, new Map());
     card.style.left = p.x + "px"; card.style.top = p.y + "px";
-    card.style.setProperty("--dbd-accent", p.color);
+    setAccent(card,p.color);
     card.dataset.table = name;
     card.style.zIndex = layers.get("table:" + name);
     const head = element(card, "div", "dbd-head");
@@ -1231,7 +1253,7 @@ function renderCanvas(root, options) {
             if (e.button !== 0) return;
             e.stopPropagation(); host.classList.add("dbd-linking");
             const right = side === "right", a = locate(field, right);
-            const path = svg(wires, "path", { class: "dbd-wire dbd-draft", stroke: p.color });
+            const path = setAccent(svg(wires, "path", { class:"dbd-wire dbd-draft" }),p.color);
             const cleanup = () => { path.remove(); host.classList.remove("dbd-linking"); };
             gesture(e, ev => path.setAttribute("d", wirePath(a, local(ev.clientX, ev.clientY), right, !right)),
               ev => {
@@ -1278,7 +1300,7 @@ function renderCanvas(root, options) {
     card.dataset.note = note.id;
     card.style.zIndex = layers.get("note:" + note.id);
     card.style.left = p.x + "px"; card.style.top = p.y + "px";
-    card.style.setProperty("--dbd-accent", p.color);
+    setAccent(card,p.color);
     const focusNote = !preview && focus?.noteId === note.id;
     const focusTitle = focusNote && focus.field === "title";
     let head, title;
@@ -1399,18 +1421,37 @@ function renderCanvas(root, options) {
     ro.disconnect();
     for (const { list, key } of scrollLists) scroll?.set(key, list.scrollTop);
   }
+  options.setSnapshotView?.(() => {
+    const starts = new Map();
+    for (const { list, limit, key } of scrollLists) {
+      const [table, cls] = JSON.parse(key);
+      const index = [...list.children].findIndex(row => row.offsetTop + row.offsetHeight > list.scrollTop);
+      const start = Math.max(0,Math.min(index,list.children.length-limit));
+      if (!starts.has(table)) starts.set(table, {});
+      starts.get(table)[cls === "dbd-column-list" ? "columns" : "indexes"] = start;
+    }
+    return { doc, layout, host, starts, positions:pos };
+  });
   if (!cards.size) element(viewport, "div", "dbd-empty", preview ? "Открыть пустую схему ↗" : "Дважды щёлкните по холсту, чтобы создать таблицу");
+  viewport.oncontextmenu = e => {
+    if (e.target.closest(".dbd-card,.dbd-hit")) return;
+    e.preventDefault(); e.stopPropagation();
+    const p = local(e.clientX, e.clientY);
+    const choices = preview ? [] : [["Добавить таблицу", () => addTable(p)], ["Добавить заметку", () => addSticky(p)]];
+    choices.push(...["png","svg"].map(format => [
+      "Экспортировать " + format.toUpperCase(), () => {
+        const change = finishStickyText?.();
+        if (change) onEdit(change);
+        options.onSnapshot(format);
+      }
+    ]));
+    onMenu(e, choices);
+  };
   if (preview) {
     viewport.onclick = onOpen;
     ro.observe(viewport);
     return dispose;
   }
-  viewport.oncontextmenu = e => {
-    if (e.target.closest(".dbd-card,.dbd-hit")) return;
-    e.preventDefault(); e.stopPropagation();
-    const p = local(e.clientX, e.clientY);
-    onMenu(e, [["Добавить таблицу", () => addTable(p)], ["Добавить заметку", () => addSticky(p)]]);
-  };
   viewport.ondblclick = e => {
     if (!e.target.closest(".dbd-card,.dbd-hit")) addTable(local(e.clientX,e.clientY));
   };
@@ -1986,6 +2027,7 @@ dbdrawModules["./sql-dialog"] = (module, require) => {
 const { Modal, Notice } = require("obsidian");
 const { element } = require("./canvas");
 const { importSQL } = require("./sql-import");
+const { saveFile } = require("./save-file");
 const { sqlExport } = require("./sql-export");
 
 class SqlDialog extends Modal {
@@ -2039,14 +2081,9 @@ class SqlDialog extends Modal {
         if (importing) await this.apply(importSQL(this.diagram,input.value,dialect.value));
         else {
           const suggested = this.file.path.replace(/\.md$/i,"") + "." + dialect.value + ".sql";
-          const remote = this.contentEl.ownerDocument.defaultView.electron.remote;
-          const choice = await remote.dialog.showSaveDialog(remote.getCurrentWindow(), {
-            title:"Сохранить SQL как", defaultPath:this.app.vault.adapter.getFullPath(suggested),
-            filters:[{name:"SQL",extensions:["sql"]}], properties:["createDirectory","showOverwriteConfirmation"]
-          });
-          if (choice.canceled || !choice.filePath) { submit.disabled = false; return; }
-          await require("node:fs/promises").writeFile(choice.filePath, input.value, "utf8");
-          new Notice("SQL сохранён: " + choice.filePath);
+          const path = await saveFile(this.app,this.contentEl.ownerDocument.defaultView,suggested,"sql",input.value);
+          if (!path) { submit.disabled = false; return; }
+          new Notice("SQL сохранён: " + path);
         }
         this.close();
       } catch (err) { message.textContent = err.message; submit.disabled = false; }
@@ -2054,6 +2091,262 @@ class SqlDialog extends Modal {
   }
 }
 module.exports = { SqlDialog };
+
+};
+dbdrawModules["./save-file"] = (module, require) => {
+"use strict";
+
+async function saveFile(app, window, suggested, extension, data) {
+  const type = extension.toUpperCase();
+  const remote = window.electron.remote;
+  const choice = await remote.dialog.showSaveDialog(remote.getCurrentWindow(), {
+    title:`Сохранить ${type} как`,
+    defaultPath:app.vault.adapter.getFullPath(suggested),
+    filters:[{name:type,extensions:[extension]}],
+    properties:["createDirectory","showOverwriteConfirmation"]
+  });
+  if (choice.canceled || !choice.filePath) return null;
+  await require("node:fs/promises").writeFile(choice.filePath,data);
+  return choice.filePath;
+}
+
+module.exports = { saveFile };
+
+};
+dbdrawModules["./snapshot"] = (module, require) => {
+"use strict";
+
+const { WIDTH, HEAD, ROW, accentColor, cardOrder, positions } = require("./layout");
+const { formatIndex } = require("./indexes");
+const { relationViews, wireGeometry } = require("./wires");
+
+const PADDING = 40;
+const FALLBACK_FONT = "system-ui, sans-serif";
+const FALLBACK_MONO = "ui-monospace, monospace";
+const escapeXML = value => String(value).replace(/[\x00-\x08\x0b\x0c\x0e-\x1f\ufffe\uffff]/g, "\ufffd")
+  .replace(/[&<>"']/g, char => ({ "&":"&amp;", "<":"&lt;", ">":"&gt;", '"':"&quot;", "'":"&apos;" })[char]);
+function rect(x,y,width,height,fill,extra = "") {
+  return `<rect x="${x}" y="${y}" width="${width}" height="${height}" fill="${escapeXML(fill)}"${extra}/>`;
+}
+function wrap(value, width, measure) {
+  const lines = [];
+  for (const paragraph of value.split("\n")) {
+    let line = "";
+    for (const word of paragraph.match(/\S+|\s+/gu) ?? []) {
+      if (line && measure(line + word, 13) > width) {
+        lines.push(line.trimEnd()); line = "";
+        if (!word.trim()) continue;
+      }
+      for (const char of word) {
+        if (line && measure(line + char, 13) > width) { lines.push(line); line = ""; }
+        line += char;
+      }
+    }
+    lines.push(line);
+  }
+  return lines;
+}
+
+function buildSnapshot(doc, layout, style, view = {}) {
+  const {
+    background, card, border, text, muted, dark, font = FALLBACK_FONT, mono = FALLBACK_MONO,
+    measure = (value, size) => [...value].length * size * 0.7
+  } = style;
+  const relations = relationViews(doc, layout);
+  const foreign = new Set(relations.map(({ child }) => JSON.stringify([child.table, child.column])));
+  const label = (value,x,y,size,extra = "") =>
+    `<text x="${x}" y="${y}" font-size="${size}"${extra}>${escapeXML(value)}</text>`;
+  const subdued = ` fill="${escapeXML(muted)}"`;
+  const code = subdued + ` font-family="${escapeXML(mono)}"`;
+  const bold = ' font-weight="600"';
+  const cards = new Map();
+  const sizes = [];
+  for (const table of doc.tables) {
+    const starts = view.starts?.get(table.name);
+    const firstColumn = starts?.columns ?? 0;
+    const firstIndex = starts?.indexes ?? 0;
+    const columns = table.columns.slice(firstColumn, firstColumn + layout.limits.columns);
+    const indexes = table.indexes.slice(firstIndex, firstIndex + layout.limits.indexes);
+    const hiddenColumns = table.columns.length > columns.length;
+    const hiddenIndexes = table.indexes.length > indexes.length;
+    const fields = columns.map(col => {
+      const keys = new Set(col.attrs.map(a => a.key));
+      const flags = [keys.has("pk") && "PK", foreign.has(JSON.stringify([table.name,col.name])) && "FK",
+        keys.has("unique") && "UQ"].filter(Boolean).join(" ");
+      const required = keys.has("not null") || keys.has("increment") || /^(small|big)?serial$/i.test(col.type) ||
+        (keys.has("pk") && !keys.has("null"));
+      return { col, flags, required };
+    });
+    let nameWidth = 80, typeWidth = 60;
+    let width = Math.max(WIDTH, 24 + measure(table.name,14,true));
+    if (table.note) width = Math.max(width, 24 + measure(table.note.text,11));
+    for (const { col, flags } of fields) {
+      nameWidth = Math.max(nameWidth, measure(col.name,13) + (flags ? measure(flags,10,true) + 10 : 0));
+      typeWidth = Math.max(typeWidth, measure(col.type,11,false,true));
+      if (col.note) width = Math.max(width, 24 + measure(col.note.text,10));
+    }
+    const indexLabels = indexes.map(i => (i.unique ? "UX  " : "") + formatIndex(i));
+    for (const value of indexLabels) width = Math.max(width, 24 + measure(value,11,false,true));
+    width = Math.ceil(Math.max(width, nameWidth + typeWidth + 112));
+    const header = HEAD + (table.note ? 10 : 0);
+    let y = header;
+    const rowY = new Map();
+    const body = [label(table.name,12,25,14,bold)];
+    if (table.note) body.push(label(table.note.text,12,42,11,subdued));
+    for (const { col, flags, required } of fields) {
+      rowY.set(col.name, y + ROW / 2);
+      body.push(rect(0,y,width,1,border));
+      if (flags) body.push(label(flags,12,y+20,10,bold));
+      body.push(label(col.name,12 + (flags ? measure(flags,10,true)+10 : 0),y+20,13));
+      body.push(label(col.type,26+nameWidth,y+20,11,code));
+      body.push(label(required ? "NOT NULL" : "NULL",38+nameWidth+typeWidth,y+20,10,code));
+      if (col.note) body.push(label(col.note.text,12,y+36,10,subdued));
+      y += ROW + (col.note ? 16 : 0);
+    }
+    const columnsBottom = y;
+    if (hiddenColumns) {
+      body.push(label(`Колонки ${firstColumn+1}–${firstColumn+columns.length} из ${table.columns.length}`,12,y+16,10,subdued));
+      y += 24;
+    }
+    if (indexes.length) {
+      body.push(rect(0,y,width,1,border), label("Индексы",12,y+17,11,bold));
+      y += 23;
+      for (const value of indexLabels) {
+        body.push(label(value,12,y+15,11,code)); y += 22;
+      }
+      if (hiddenIndexes) {
+        body.push(label(`Индексы ${firstIndex+1}–${firstIndex+indexes.length} из ${table.indexes.length}`,12,y+14,10,subdued));
+        y += 19;
+      }
+    }
+    const height = y + 8;
+    cards.set("table:" + table.name, { key:table.name, width, height, header, body,
+      endpoint: column => rowY.get(column) ?? (table.columns.findIndex(c => c.name === column) < firstColumn ? header : columnsBottom) });
+    sizes.push({ width, height });
+  }
+  for (const note of doc.notes) {
+    const width = WIDTH;
+    const header = note.title ? HEAD : 0;
+    let y = header;
+    const body = [];
+    if (note.title) {
+      const title = wrap(note.title,width-24,value => measure(value,14,true));
+      title.forEach((value,i) => body.push(label(value,12,23+i*17,14,bold)));
+      y += (title.length-1)*17;
+    }
+    const noteHeader = y;
+    y += 12;
+    for (const value of wrap(note.body,width-24,measure)) {
+      body.push(label(value,12,y+13,13,' xml:space="preserve"')); y += 19;
+    }
+    const height = Math.max(55,y+8);
+    cards.set("note:" + note.id, { key:note, width, height, header:noteHeader, body, sticky:true });
+    sizes.push({ width, height });
+  }
+  const placement = positions(doc, layout, sizes);
+  let left = 0, top = 0, right = 0, bottom = 0;
+  const include = (x,y) => {
+    left = Math.min(left,x); top = Math.min(top,y);
+    right = Math.max(right,x); bottom = Math.max(bottom,y);
+  };
+  for (const item of cards.values()) {
+    Object.assign(item, view.positions?.get(item.key) ?? placement.get(item.key));
+    item.color = accentColor(item.color,dark);
+    include(item.x,item.y); include(item.x+item.width,item.y+item.height);
+  }
+  const paths = [];
+  for (const { ref, child, one, settings } of relations) {
+    const from = cards.get("table:" + ref.from.table), to = cards.get("table:" + ref.to.table);
+    const { path, tip } = wireGeometry(from,to,from.y+from.endpoint(ref.from.column),to.y+to.endpoint(ref.to.column),
+      settings?.via,one ? null : child === ref.from);
+    for (const d of tip ? [path,tip] : [path]) {
+      // A Bézier segment lies within the bounds of its control points.
+      const coordinates = d.match(/-?\d+(?:\.\d+)?(?:e[+-]?\d+)?/gi).map(Number);
+      for (let i = 0; i < coordinates.length; i += 2) include(coordinates[i],coordinates[i+1]);
+      paths.push(`<path d="${d}" stroke="${escapeXML(from.color)}"/>`);
+    }
+  }
+  const x = Math.floor(left)-PADDING, y = Math.floor(top)-PADDING;
+  const width = Math.ceil(right)+PADDING-x, height = Math.ceil(bottom)+PADDING-y;
+  const objects = cardOrder(doc,layout.stack).map(id => {
+    const item = cards.get(id);
+    const { width:w, height:h, color } = item;
+    return [
+      `<g data-kind="${item.sticky ? "note" : "table"}" transform="translate(${item.x} ${item.y})">`,
+      rect(0,0,w,h,card,` rx="9" stroke="${escapeXML(border)}"`),
+      item.sticky ? rect(0,0,w,h,color,' rx="9" fill-opacity=".16"') : "",
+      item.header ? rect(0,0,w,item.header,color,' rx="9" fill-opacity=".18"') : "",
+      item.header ? rect(5,0,w-10,3,color,' rx="1.5"') : "",
+      ...item.body, "</g>"
+    ].join("\n");
+  });
+  const svg = [
+    `<svg xmlns="http://www.w3.org/2000/svg" width="${width}" height="${height}" viewBox="${x} ${y} ${width} ${height}" font-family="${escapeXML(font)}" fill="${escapeXML(text)}">`,
+    rect(x,y,width,height,background),
+    '<g fill="none" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">',
+    ...paths, "</g>", ...objects, "</svg>"
+  ].join("\n");
+  return { svg, width, height };
+}
+
+module.exports = { buildSnapshot };
+
+};
+dbdrawModules["./snapshot-desktop"] = (module, require) => {
+"use strict";
+
+const { buildSnapshot } = require("./snapshot");
+
+function readTheme(host, document) {
+  const style = document.defaultView.getComputedStyle(host);
+  const color = (name, fallback) => style.getPropertyValue(name).trim() || fallback;
+  const dark = style.colorScheme === "dark";
+  const font = [color("--font-interface",""), "system-ui", "sans-serif"].filter(Boolean).join(", ");
+  const mono = [color("--font-monospace",""), "ui-monospace", "monospace"].filter(Boolean).join(", ");
+  const context = document.createElement("canvas").getContext("2d");
+  return {
+    dark, font, mono,
+    background: color("--dbd-paper", dark ? "#202020" : "#fff"),
+    card: color("--dbd-card", dark ? "#262626" : "#f6f6f6"),
+    border: color("--dbd-border", dark ? "#444" : "#ccc"),
+    text: color("--dbd-text", dark ? "#eee" : "#222"),
+    muted: color("--dbd-sub", dark ? "#bbb" : "#555"),
+    measure(value,size,bold,monospace) {
+      context.font = `${bold ? "600" : "400"} ${size}px ${monospace ? mono : font}`;
+      return context.measureText(value).width;
+    }
+  };
+}
+
+async function pngBytes(document, { svg, width, height }) {
+  // Chromium has a finite 2D canvas size and allocation can otherwise exhaust memory.
+  if (width > 16384 || height > 16384 || width * height > 64_000_000) {
+    throw Error("Схема слишком велика для PNG. Сохраните её в SVG.");
+  }
+  const win = document.defaultView;
+  const url = win.URL.createObjectURL(new win.Blob([svg], { type:"image/svg+xml;charset=utf-8" }));
+  try {
+    const image = new win.Image();
+    image.src = url;
+    await image.decode();
+    const canvas = document.createElement("canvas");
+    canvas.width = width; canvas.height = height;
+    const context = canvas.getContext("2d");
+    if (!context) throw Error("Не удалось создать изображение.");
+    context.drawImage(image,0,0);
+    const blob = await new Promise(resolve => canvas.toBlob(resolve,"image/png"));
+    if (!blob) throw Error("Не удалось сохранить PNG.");
+    return new Uint8Array(await blob.arrayBuffer());
+  } finally { win.URL.revokeObjectURL(url); }
+}
+
+async function snapshotData(doc, layout, host, view, format) {
+  const document = host.ownerDocument;
+  const snapshot = buildSnapshot(doc,layout,readTheme(host,document),view);
+  return format === "png" ? pngBytes(document,snapshot) : snapshot.svg;
+}
+
+module.exports = { snapshotData };
 
 };
 dbdrawModules["./plugin"] = (module, require) => {
@@ -2067,6 +2360,8 @@ const { layoutPath, readPair, derive, same, writePair } = require("./storage");
 const { formatIndex, parseIndexInput, validateIndex } = require("./indexes");
 const { writeName } = require("./names");
 const { SqlDialog } = require("./sql-dialog");
+const { snapshotData } = require("./snapshot-desktop");
+const { saveFile } = require("./save-file");
 const VIEW = "dbdraw-editor";
 const DB_ICON = "dbdraw-monogram";
 const DOTS_KEY = "dbdraw-show-dots";
@@ -2202,6 +2497,7 @@ class Surface {
   attach(path) {
     if (path !== this.path) {
       this.history = []; this.snapshot = null;
+      this.snapshotView = null;
       this.camera = { x: 0, y: 0, z: 1 };
       this.scroll = new Map();
     }
@@ -2234,6 +2530,8 @@ class Surface {
       // A blur and the following click can both belong to this render before the first write finishes.
       let editBase = snap;
       this.dispose = renderCanvas(this.el, { doc, layout, camera: this.camera, scroll: this.scroll, title: file.basename, initial, focus,
+        setSnapshotView: read => { this.snapshotView = read; },
+        onSnapshot: format => this.exportSnapshot(format),
         canUndo: !!this.history.length, onUndo: () => this.undo(),
         onToggleDots: () => this.plugin.toggleDots(),
         onOpen: () => this.plugin.openDiagram(file), onSource: () => this.plugin.source(file, doc.block.open.n),
@@ -2289,6 +2587,7 @@ class Surface {
     } catch (err) {
       if (id !== this.revision) return;
       this.snapshot = null;
+      this.snapshotView = null;
       this.dispose?.(); this.el.replaceChildren();
       const box = element(this.el, "div", "dbd-error");
       element(box, "strong", "", "Не удалось открыть схему");
@@ -2296,6 +2595,23 @@ class Surface {
       if (file) button(box, "", "Открыть исходный текст", "Открыть исходный текст",
         () => this.plugin.source(file, err.line || 1));
     }
+  }
+  async exportSnapshot(format) {
+    const path = this.path;
+    try {
+      await this.plugin.queue;
+      const file = this.plugin.app.vault.getAbstractFileByPath(path);
+      if (!(file instanceof TFile) || this.path !== path || !this.plugin.surfaces.has(this)) return;
+      await this.refresh();
+      const view = this.snapshotView?.();
+      if (!view || this.path !== path) return;
+      const data = await snapshotData(view.doc,view.layout,view.host,view,format);
+      const now = new Date();
+      const date = [now.getFullYear(), now.getMonth()+1, now.getDate()].map(n => String(n).padStart(2,"0")).join("-");
+      const suggested = path.replace(/\.md$/i,"") + "-" + date + "." + format;
+      const saved = await saveFile(this.plugin.app,view.host.ownerDocument.defaultView,suggested,format,data);
+      if (saved) new Notice(format.toUpperCase() + " сохранён: " + saved);
+    } catch (error) { new Notice("Не удалось экспортировать схему. " + error.message); }
   }
   edit(op, position, focus, before = this.snapshot, stickyText) {
     const path = this.path;
@@ -2381,6 +2697,18 @@ module.exports = class DbDraw extends Plugin {
     const createDiagram = () => new NameDialog(this).open();
     this.addRibbonIcon(DB_ICON, "dbDraw: Создать схему БД", createDiagram);
     this.addCommand({ id: "create", name: "Создать схему БД", callback: createDiagram });
+    for (const format of ["png","svg"]) this.addCommand({
+      id:"export-" + format, name:"Экспортировать " + format.toUpperCase(),
+      checkCallback: checking => {
+        const view = this.app.workspace.getActiveViewOfType(DiagramView);
+        const note = this.app.workspace.getActiveViewOfType(MarkdownView);
+        const surface = view?.surface ?? [...this.surfaces].find(s =>
+          s.preview && note?.file?.path === s.path && note.contentEl.contains(s.el));
+        if (!surface?.snapshotView) return false;
+        if (!checking) surface.exportSnapshot(format);
+        return true;
+      }
+    });
     this.addCommand({ id: "open", name: "Открыть схему текущей заметки", checkCallback: checking => {
       const file = this.app.workspace.getActiveFile();
       if (file?.extension !== "md") return false;

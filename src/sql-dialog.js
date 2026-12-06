@@ -2,6 +2,7 @@
 const { Modal, Notice } = require("obsidian");
 const { element } = require("./canvas");
 const { importSQL } = require("./sql-import");
+const { saveFile } = require("./save-file");
 const { sqlExport } = require("./sql-export");
 
 class SqlDialog extends Modal {
@@ -55,14 +56,9 @@ class SqlDialog extends Modal {
         if (importing) await this.apply(importSQL(this.diagram,input.value,dialect.value));
         else {
           const suggested = this.file.path.replace(/\.md$/i,"") + "." + dialect.value + ".sql";
-          const remote = this.contentEl.ownerDocument.defaultView.electron.remote;
-          const choice = await remote.dialog.showSaveDialog(remote.getCurrentWindow(), {
-            title:"Сохранить SQL как", defaultPath:this.app.vault.adapter.getFullPath(suggested),
-            filters:[{name:"SQL",extensions:["sql"]}], properties:["createDirectory","showOverwriteConfirmation"]
-          });
-          if (choice.canceled || !choice.filePath) { submit.disabled = false; return; }
-          await require("node:fs/promises").writeFile(choice.filePath, input.value, "utf8");
-          new Notice("SQL сохранён: " + choice.filePath);
+          const path = await saveFile(this.app,this.contentEl.ownerDocument.defaultView,suggested,"sql",input.value);
+          if (!path) { submit.disabled = false; return; }
+          new Notice("SQL сохранён: " + path);
         }
         this.close();
       } catch (err) { message.textContent = err.message; submit.disabled = false; }

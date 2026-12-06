@@ -1,12 +1,30 @@
 .dbd-view { padding: 0 !important; overflow: hidden !important; }
-.dbd { --dbd-paper: #f7f8fc; --dbd-card: #fff; --dbd-text: #252b3c; --dbd-sub: #626c80; --dbd-border: #dde1eb; --dbd-dot: #d8dce9; color: var(--dbd-text); background: var(--dbd-paper); font-family: var(--font-interface), system-ui, sans-serif; position: relative; display: flex; flex-direction: column; overflow: hidden; isolation: isolate; }
-.theme-dark .dbd { --dbd-paper: #1b1e28; --dbd-card: #272b38; --dbd-text: #ebedf7; --dbd-sub: #b1b7cc; --dbd-border: #3c4254; --dbd-dot: #333949; }
+.dbd {
+  --dbd-paper: var(--background-primary);
+  --dbd-card: var(--background-secondary);
+  --dbd-text: var(--text-normal);
+  --dbd-sub: var(--text-muted);
+  --dbd-border: var(--background-modifier-border);
+  --dbd-dot: color-mix(in srgb, var(--text-muted) 30%, var(--dbd-paper));
+  color-scheme: light;
+  color: var(--dbd-text);
+  background: var(--dbd-paper);
+  font-family: var(--font-interface), system-ui, sans-serif;
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  isolation: isolate;
+}
+.theme-dark .dbd { color-scheme: dark; }
+.dbd :is(.dbd-card,.dbd-wire) { --dbd-accent: var(--dbd-accent-light); }
+.theme-dark .dbd :is(.dbd-card,.dbd-wire) { --dbd-accent: var(--dbd-accent-dark); }
 .dbd-editor { height: 100%; min-height: 180px; outline: 0; }
 .dbd-preview { height: clamp(220px, 36vh, 380px); margin: 12px 0; border: 1px solid var(--dbd-border); border-radius: 12px; }
 .dbd *, .dbd *::before, .dbd *::after { box-sizing: border-box; }
 .dbd-bar { display: flex; align-items: center; gap: 12px; padding: 0 16px; height: 50px; flex: none; background: var(--dbd-card); border-bottom: 1px solid var(--dbd-border); }
-.dbd-dbicon { display: inline-block; width: 17px; height: 18px; border: 1.7px solid #677ad3; border-radius: 50% / 20%; position: relative; }
-.dbd-dbicon::before, .dbd-dbicon::after { content: ""; position: absolute; left: -1px; right: -1px; height: 5px; border-bottom: 1.5px solid #677ad3; border-radius: 50%; }
+.dbd-dbicon { display: inline-block; width: 17px; height: 18px; border: 1.7px solid var(--interactive-accent); border-radius: 50% / 20%; position: relative; }
+.dbd-dbicon::before, .dbd-dbicon::after { content: ""; position: absolute; left: -1px; right: -1px; height: 5px; border-bottom: 1.5px solid var(--interactive-accent); border-radius: 50%; }
 .dbd-dbicon::after { top: 6px; }
 .dbd-filename { font-size: 14px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .dbd-actions { display: flex; gap: 5px; margin-left: auto; align-items: center; }
@@ -14,9 +32,9 @@
 .dbd button[hidden] { display: none; }
 .dbd .dbd-actions button, .dbd-tools button { border-radius: 6px; padding: 4px 9px; font-size: 13px; height: 29px; color: var(--dbd-sub); }
 .dbd button:hover { background: color-mix(in srgb, var(--dbd-text) 7%, transparent); }
-.dbd button:focus-visible { outline: 2px solid #7484d9; outline-offset: -1px; }
-.dbd .dbd-primary { background: #5265bc; color: white; padding: 4px 12px; }
-.dbd .dbd-primary:hover { background: #4558a9; }
+.dbd button:focus-visible { outline: 2px solid var(--interactive-accent); outline-offset: -1px; }
+.dbd .dbd-actions .dbd-primary { background: var(--interactive-accent); color: var(--text-on-accent); padding: 4px 12px; }
+.dbd .dbd-actions .dbd-primary:hover { background: var(--interactive-accent-hover); }
 .dbd button:disabled { opacity: .35; }
 .dbd-viewport { position: relative; flex: 1; overflow: hidden; touch-action: none; background-image: radial-gradient(var(--dbd-dot) 1px, transparent 1px); background-size: 16px 16px; cursor: grab; user-select: none; }
 .dbd-preview .dbd-viewport { cursor: pointer; }
@@ -25,11 +43,11 @@
 .dbd-tools .dbd-dots-toggle[aria-pressed="true"] { background: color-mix(in srgb, var(--dbd-text) 9%, var(--dbd-card)); color: var(--dbd-text); }
 .dbd-world { position: absolute; left: 0; top: 0; transform-origin: 0 0; }
 .dbd-wires { position: absolute; top: 0; left: 0; overflow: visible; pointer-events: none; }
-.dbd-wire { fill: none; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; }
+.dbd-wire { fill: none; stroke: var(--dbd-accent); stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; }
 .dbd-hit { fill: none; stroke: transparent; stroke-width: 12; pointer-events: stroke; cursor: grab; }
 .dbd-hit:active { cursor: grabbing; }
 .dbd-draft { stroke-dasharray: 5 3; }
-.dbd-card { position: absolute; width: 272px; border-radius: 10px; background: var(--dbd-card); box-shadow: 0 3px 9px #18254412, 0 0 0 1px var(--dbd-border); margin: 0; padding: 0; }
+.dbd-card { position: absolute; width: 272px; border-radius: 10px; background: var(--dbd-card); box-shadow: 0 3px 9px var(--background-modifier-box-shadow), 0 0 0 1px var(--dbd-border); margin: 0; padding: 0; }
 .dbd-head { min-height: 46px; display: flex; align-items: center; gap: 4px; padding: 0 8px; border-radius: 10px 10px 0 0; background: color-mix(in srgb, var(--dbd-accent) 13%, var(--dbd-card)); border-top: 3px solid var(--dbd-accent); border-bottom: 1px solid var(--dbd-border); cursor: grab; }
 .dbd-grip { color: var(--dbd-accent); font-size: 17px; }
 .dbd-heading { flex: 1; min-width: 0; padding: 4px 0; }
@@ -119,9 +137,17 @@
 .dbd-index-row .dbd-menu { height: 16px; line-height: 14px; }
 .dbd-form label.dbd-checkbox { display: flex; align-items: center; }
 .dbd-empty { position: absolute; pointer-events: none; top: 46%; width: 100%; text-align: center; color: var(--dbd-sub); font-size: 14px; }
-.dbd-tools { position: absolute; bottom: 16px; right: 16px; display: flex; align-items: center; padding: 3px; border: 1px solid var(--dbd-border); border-radius: 8px; background: var(--dbd-card); box-shadow: 0 2px 8px #1825440f; }
+.dbd-tools { position: absolute; bottom: 16px; right: 16px; display: flex; align-items: center; padding: 3px; border: 1px solid var(--dbd-border); border-radius: 8px; background: var(--dbd-card); box-shadow: 0 2px 8px var(--background-modifier-box-shadow); }
 .dbd-tools span { min-width: 36px; text-align: center; font-size: 11px; color: var(--dbd-sub); }
 .dbd-form { display: grid; gap: 12px; }
+.dbd-form { color: var(--text-normal); font-family: var(--font-interface), system-ui, sans-serif; }
+.dbd-form :is(input:not([type="checkbox"]), select, textarea) {
+  background-color: var(--background-modifier-form-field);
+  border-color: var(--background-modifier-border);
+  color: var(--text-normal);
+}
+.dbd-form button.mod-cta { background: var(--interactive-accent); color: var(--text-on-accent); }
+.dbd-form button.mod-cta:hover { background: var(--interactive-accent-hover); }
 .dbd-form label { display: grid; gap: 7px; }
 .dbd-form .dbd-message { color: var(--text-error); }
 .dbd-form .dbd-message:empty { display: none; }

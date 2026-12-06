@@ -1,5 +1,7 @@
 "use strict";
 
+const { uniqueColumns } = require("./schema");
+
 const sameEnd = (a,b) => a.table === b.table && a.column === b.column;
 const plainEnd = p => ({ table:p.table, column:p.column });
 const sameWire = (a,b) => sameEnd(a.from,b.from) && sameEnd(a.to,b.to);
@@ -61,4 +63,34 @@ function wirePath(a, b, ar, br, via) {
   return start + segment(a,via,startSign*first,-tangent) + segment(via,b,tangent,endSign*last);
 }
 
-module.exports = { readWires, editWires, sameWire, inferredReverse, wirePath };
+function relationViews(doc, layout) {
+  const unique = uniqueColumns(doc);
+  const explicitUnique = new Set(doc.refs.filter(ref => ref.op === "-").map(ref => JSON.stringify([ref.from.table, ref.from.column])));
+  return doc.refs.map(ref => {
+    const settings = layout.wires.find(w => sameWire(w,ref));
+    const reverse = ref.op !== "-" && !settings?.many && inferredReverse(ref,unique);
+    const child = reverse ? ref.to : ref.from, parent = reverse ? ref.from : ref.to;
+    const childUnique = unique.get(child.table).has(child.column) || explicitUnique.has(JSON.stringify([child.table, child.column]));
+    const one = ref.op === "-" || (!settings?.many && childUnique);
+    return { ref, settings, child, parent, one };
+  });
+}
+
+function wireGeometry(from, to, fromY, toY, via, arrowAtStart) {
+  const stacked = from.x + from.width + 20 > to.x && to.x + to.width + 20 > from.x;
+  const autoRight = stacked || from.x <= to.x;
+  const side = (card, fallback) => {
+    if (!via || (via.x >= card.x && via.x <= card.x + card.width)) return fallback;
+    return via.x > card.x;
+  };
+  const right = side(from, autoRight), destRight = side(to, stacked || !autoRight);
+  const a = { x:from.x + (right ? from.width : 0), y:fromY };
+  const b = { x:to.x + (destRight ? to.width : 0), y:toY };
+  const path = wirePath(a,b,right,destRight,via);
+  if (arrowAtStart === null) return { path };
+  const tip = arrowAtStart ? a : b;
+  const tailX = tip.x + ((arrowAtStart ? right : destRight) ? 8 : -8);
+  return { path, tip:`M ${tailX} ${tip.y - 4} L ${tip.x} ${tip.y} L ${tailX} ${tip.y + 4}` };
+}
+
+module.exports = { readWires, editWires, sameWire, inferredReverse, relationViews, wirePath, wireGeometry };

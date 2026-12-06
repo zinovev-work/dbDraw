@@ -1,8 +1,8 @@
 "use strict";
 
-const { WIDTH, ROW, PALETTE, STICKY_COLOR, cardOrder, positions } = require("./layout");
+const { WIDTH, ROW, PALETTE, STICKY_COLOR, accentColor, cardOrder, positions } = require("./layout");
 
-const { inferredReverse, sameWire, wirePath } = require("./wires");
+const { inferredReverse, relationViews, wireGeometry, wirePath } = require("./wires");
 const { uniqueColumns } = require("./schema");
 const { writeName } = require("./names");
 const { formatIndexColumns } = require("./indexes");
@@ -24,6 +24,11 @@ function svg(parent, tag, attrs = {}) {
   const el = parent.ownerDocument.createElementNS("http://www.w3.org/2000/svg", tag);
   for (const [k,v] of Object.entries(attrs)) el.setAttribute(k, v);
   parent.appendChild(el);
+  return el;
+}
+function setAccent(el, color) {
+  el.style.setProperty("--dbd-accent-light",color);
+  el.style.setProperty("--dbd-accent-dark",accentColor(color,true));
   return el;
 }
 function fresh(base, names) {
@@ -62,20 +67,12 @@ function renderCanvas(root, options) {
   const layers = new Map(cardOrder(doc, layout.stack).map((key, i) => [key, String(i + 1)]));
   const cards = new Map(), rows = new Map();
   const scrollLists = [];
-  const unique = uniqueColumns(doc);
-  const explicitUnique = new Set(doc.refs.filter(ref => ref.op === "-").map(ref => JSON.stringify([ref.from.table, ref.from.column])));
   const primary = new Map(doc.tables.map(t => {
     const pk = t.columns.filter(c => c.attrs.some(a => a.key === "pk"));
     return [t.name, pk.length === 1 ? pk[0].name : null];
   }));
-  const relations = doc.refs.map(ref => {
-    const settings = layout.wires.find(w => sameWire(w,ref));
-    const reverse = ref.op !== "-" && !settings?.many && inferredReverse(ref,unique);
-    const child = reverse ? ref.to : ref.from, parent = reverse ? ref.from : ref.to;
-    const childUnique = unique.get(child.table).has(child.column) || explicitUnique.has(JSON.stringify([child.table, child.column]));
-    const one = ref.op === "-" || (!settings?.many && childUnique);
-    return { ref, settings, child, parent, one };
-  });
+  const relations = relationViews(doc, layout);
+  const uniqueKeys = uniqueColumns(doc);
   const camera = options.camera || { x: 0, y: 0, z: 1 };
   root.replaceChildren();
   const host = element(root, "div", "dbd " + (preview ? "dbd-preview" : "dbd-editor"));
@@ -165,30 +162,19 @@ function renderCanvas(root, options) {
     const draft = wires.querySelector(".dbd-draft");
     wires.replaceChildren();
     for (const {ref, settings, child, parent, one} of relations) {
-      const source = pos.get(ref.from.table), target = pos.get(ref.to.table);
-      const stacked = source.x + cards.get(ref.from.table).offsetWidth + 20 > target.x &&
-        target.x + cards.get(ref.to.table).offsetWidth + 20 > source.x;
-      const autoRight = stacked || source.x <= target.x;
-      const autoDestRight = stacked || !autoRight;
-      const side = (via, x, table, fallback) => {
-        if (!via || (via.x >= x && via.x <= x + cards.get(table).offsetWidth)) return fallback;
-        return via.x > x;
-      };
-      const line = svg(wires, "path", { class:"dbd-wire", stroke:source.color });
-      const arrow = one ? null : svg(wires, "path", { class:"dbd-wire dbd-arrow", stroke:source.color });
+      const source = pos.get(ref.from.table);
+      const target = pos.get(ref.to.table);
+      const from = { ...source, width:cards.get(ref.from.table).offsetWidth };
+      const to = { ...target, width:cards.get(ref.to.table).offsetWidth };
+      const line = setAccent(svg(wires, "path", { class:"dbd-wire" }),source.color);
+      const arrow = one ? null : setAccent(svg(wires, "path", { class:"dbd-wire dbd-arrow" }),source.color);
       const hit = preview ? null : svg(wires, "path", { class:"dbd-hit" });
       function updatePath(via) {
-        const right = side(via, source.x, ref.from.table, autoRight);
-        const destRight = side(via, target.x, ref.to.table, autoDestRight);
-        const a = locate(ref.from, right), b = locate(ref.to, destRight);
-        const d = wirePath(a,b,right,destRight,via);
-        line.setAttribute("d",d);
-        hit?.setAttribute("d",d);
-        if (!arrow) return;
-        const atStart = child === ref.from;
-        const tip = atStart ? a : b;
-        const tailX = tip.x + ((atStart ? right : destRight) ? 8 : -8);
-        arrow.setAttribute("d", "M " + tailX + " " + (tip.y - 4) + " L " + tip.x + " " + tip.y + " L " + tailX + " " + (tip.y + 4));
+        const { path, tip } = wireGeometry(from, to, locate(ref.from, false).y, locate(ref.to, false).y,
+          via, one ? null : child === ref.from);
+        line.setAttribute("d", path);
+        hit?.setAttribute("d", path);
+        if (arrow) arrow.setAttribute("d", tip);
       }
       updatePath(settings?.via);
       if (preview) continue;
@@ -217,7 +203,7 @@ function renderCanvas(root, options) {
       const menu = e => {
         e.preventDefault(); e.stopPropagation();
         if (e.type === "click" && dragged) { dragged = false; return; }
-        const autoReverse = inferredReverse(ref,unique);
+        const autoReverse = inferredReverse(ref, uniqueKeys);
         const choices = [
           ["Определять по ключам", () => mode({one:false,reverse:autoReverse}), null, ref.op !== "-" && !settings?.many],
           ["Задать один к одному (1:1)", () => mode({one:true,reverse:child === ref.to}), null, ref.op === "-"]
@@ -347,7 +333,7 @@ function renderCanvas(root, options) {
     cards.set(name, card);
     rows.set(name, new Map());
     card.style.left = p.x + "px"; card.style.top = p.y + "px";
-    card.style.setProperty("--dbd-accent", p.color);
+    setAccent(card,p.color);
     card.dataset.table = name;
     card.style.zIndex = layers.get("table:" + name);
     const head = element(card, "div", "dbd-head");
@@ -404,7 +390,7 @@ function renderCanvas(root, options) {
             if (e.button !== 0) return;
             e.stopPropagation(); host.classList.add("dbd-linking");
             const right = side === "right", a = locate(field, right);
-            const path = svg(wires, "path", { class: "dbd-wire dbd-draft", stroke: p.color });
+            const path = setAccent(svg(wires, "path", { class:"dbd-wire dbd-draft" }),p.color);
             const cleanup = () => { path.remove(); host.classList.remove("dbd-linking"); };
             gesture(e, ev => path.setAttribute("d", wirePath(a, local(ev.clientX, ev.clientY), right, !right)),
               ev => {
@@ -451,7 +437,7 @@ function renderCanvas(root, options) {
     card.dataset.note = note.id;
     card.style.zIndex = layers.get("note:" + note.id);
     card.style.left = p.x + "px"; card.style.top = p.y + "px";
-    card.style.setProperty("--dbd-accent", p.color);
+    setAccent(card,p.color);
     const focusNote = !preview && focus?.noteId === note.id;
     const focusTitle = focusNote && focus.field === "title";
     let head, title;
@@ -572,18 +558,37 @@ function renderCanvas(root, options) {
     ro.disconnect();
     for (const { list, key } of scrollLists) scroll?.set(key, list.scrollTop);
   }
+  options.setSnapshotView?.(() => {
+    const starts = new Map();
+    for (const { list, limit, key } of scrollLists) {
+      const [table, cls] = JSON.parse(key);
+      const index = [...list.children].findIndex(row => row.offsetTop + row.offsetHeight > list.scrollTop);
+      const start = Math.max(0,Math.min(index,list.children.length-limit));
+      if (!starts.has(table)) starts.set(table, {});
+      starts.get(table)[cls === "dbd-column-list" ? "columns" : "indexes"] = start;
+    }
+    return { doc, layout, host, starts, positions:pos };
+  });
   if (!cards.size) element(viewport, "div", "dbd-empty", preview ? "Открыть пустую схему ↗" : "Дважды щёлкните по холсту, чтобы создать таблицу");
+  viewport.oncontextmenu = e => {
+    if (e.target.closest(".dbd-card,.dbd-hit")) return;
+    e.preventDefault(); e.stopPropagation();
+    const p = local(e.clientX, e.clientY);
+    const choices = preview ? [] : [["Добавить таблицу", () => addTable(p)], ["Добавить заметку", () => addSticky(p)]];
+    choices.push(...["png","svg"].map(format => [
+      "Экспортировать " + format.toUpperCase(), () => {
+        const change = finishStickyText?.();
+        if (change) onEdit(change);
+        options.onSnapshot(format);
+      }
+    ]));
+    onMenu(e, choices);
+  };
   if (preview) {
     viewport.onclick = onOpen;
     ro.observe(viewport);
     return dispose;
   }
-  viewport.oncontextmenu = e => {
-    if (e.target.closest(".dbd-card,.dbd-hit")) return;
-    e.preventDefault(); e.stopPropagation();
-    const p = local(e.clientX, e.clientY);
-    onMenu(e, [["Добавить таблицу", () => addTable(p)], ["Добавить заметку", () => addSticky(p)]]);
-  };
   viewport.ondblclick = e => {
     if (!e.target.closest(".dbd-card,.dbd-hit")) addTable(local(e.clientX,e.clientY));
   };
