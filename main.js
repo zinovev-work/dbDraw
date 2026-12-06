@@ -4,12 +4,37 @@ const dbdrawModules = Object.create(null);
 dbdrawModules["./wires"] = (module, require) => {
 "use strict";
 
-const { uniqueColumns } = require("./schema");
+const { writeTableName, writeName } = require("./names");
+const { keyColumns } = require("./indexes");
 
-const sameEnd = (a,b) => a.table === b.table && a.column === b.column;
-const plainEnd = p => ({ table:p.table, column:p.column });
+const endpointColumns = end => end.columns ?? [end.column];
+const sameColumns = (a,b) => a.length === b.length && a.every((column,i) => column === b[i]);
+const sameEnd = (a,b) => a.table === b.table && sameColumns(endpointColumns(a),endpointColumns(b));
+const plainEnd = ({ table, column, columns }) => ({ table, column, ...(columns ? { columns } : {}) });
 const sameWire = (a,b) => sameEnd(a.from,b.from) && sameEnd(a.to,b.to);
-const validEnd = p => typeof p?.table === "string" && typeof p.column === "string";
+const validEnd = p => typeof p?.table === "string" && typeof p.column === "string" &&
+  (p.columns === undefined || (Array.isArray(p.columns) && p.columns.length > 1 &&
+    p.columns[0] === p.column && new Set(p.columns).size === p.columns.length && p.columns.every(c => typeof c === "string")));
+function operationEnds(op) {
+  return { from:plainEnd(op), to:plainEnd({ table:op.targetTable, column:op.targetColumn, columns:op.targetColumns }) };
+}
+function wireFields({ from, to }) {
+  return { ...plainEnd(from), targetTable:to.table, targetColumn:to.column,
+    ...(to.columns ? { targetColumns:to.columns } : {}) };
+}
+function endpointText(end) {
+  const names = endpointColumns(end).map(column => writeName(column));
+  return writeTableName(end.table) + "." + (names.length === 1 ? names[0] : "(" + names.join(", ") + ")");
+}
+function endpointLabel(end) {
+  const columns = endpointColumns(end);
+  return end.table + "." + (columns.length === 1 ? columns[0] : "(" + columns.join(", ") + ")");
+}
+function keyGroups(doc) {
+  return new Map(doc.tables.map(t => [t.name,new Set(keyColumns(t).map(tupleKey))]));
+}
+const tupleKey = columns => JSON.stringify([...columns].sort());
+const groupKey = end => tupleKey(endpointColumns(end));
 const validPoint = p => Number.isFinite(p?.x) && Number.isFinite(p.y);
 
 function readWires(value = []) {
@@ -23,14 +48,19 @@ function readWires(value = []) {
 // References are keyed by DBML endpoints, independently of text offsets and canvas positions.
 function editWires(wires, op) {
   if (op.kind === "renameTable" || op.kind === "renameColumn" || op.kind === "dropTable" || op.kind === "dropColumn") {
-    const matches = p => p.table === op.table && (op.column === undefined || p.column === op.column);
+    const matches = p => p.table === op.table && (op.column === undefined || endpointColumns(p).includes(op.column));
     if (!wires.some(w => matches(w.from) || matches(w.to))) return wires;
     if (op.kind.startsWith("drop")) return wires.filter(w => !matches(w.from) && !matches(w.to));
-    const rename = p => matches(p) ? { ...p, [op.column === undefined ? "table" : "column"]:op.name } : p;
+    const rename = p => {
+      if (!matches(p)) return p;
+      if (op.column === undefined) return { ...p, table:op.name };
+      const columns = endpointColumns(p).map(column => column === op.column ? op.name : column);
+      return { ...p, column:columns[0], ...(p.columns ? { columns } : {}) };
+    };
     return wires.map(w => ({ ...w, from:rename(w.from), to:rename(w.to) }));
   }
   if (!["route","cardinality","unlink"].includes(op.kind)) return wires;
-  const ends = { from:plainEnd(op), to:{ table:op.targetTable, column:op.targetColumn } };
+  const ends = operationEnds(op);
   const i = wires.findIndex(w => sameWire(w, ends));
   const next = { ...ends, ...wires[i] };
   if (op.kind === "route") {
@@ -48,8 +78,12 @@ function editWires(wires, op) {
   return wires.map((w,n) => n === i ? next : w);
 }
 
-function inferredReverse(ref, unique) {
-  return unique.get(ref.from.table).has(ref.from.column) && !unique.get(ref.to.table).has(ref.to.column);
+function isUnique(end, unique, groups) {
+  return endpointColumns(end).length === 1
+    ? unique.get(end.table)?.has(end.column) : groups?.get(end.table)?.has(groupKey(end));
+}
+function inferredReverse(ref, unique, groups) {
+  return isUnique(ref.from,unique,groups) && !isUnique(ref.to,unique,groups);
 }
 
 function wirePath(a, b, ar, br, via) {
@@ -67,14 +101,75 @@ function wirePath(a, b, ar, br, via) {
   return start + segment(a,via,startSign*first,-tangent) + segment(via,b,tangent,endSign*last);
 }
 
-function relationViews(doc, layout) {
-  const unique = uniqueColumns(doc);
-  const explicitUnique = new Set(doc.refs.filter(ref => ref.op === "-").map(ref => JSON.stringify([ref.from.table, ref.from.column])));
-  return doc.refs.map(ref => {
+function inspectReferences(doc) {
+  const columns = new Map(doc.tables.map(table => [table.name, new Set(table.columns.map(col => col.name))]));
+  const valid = [], broken = [];
+  const exists = end => columns.get(end.table)?.has(end.column);
+  for (const ref of doc.refs) {
+    const missing = [ref.from, ref.to].flatMap(end => endpointColumns(end).map(column => ({ table:end.table,column }))).filter(end => !exists(end));
+    if (missing.length) broken.push({ ref, missing });
+    else valid.push(ref);
+  }
+  return { columns, valid, broken };
+}
+
+function tableGraph(tables, refs) {
+  const outgoing = new Map(tables.map(t => [t.name, new Set()]));
+  const incoming = new Map(tables.map(t => [t.name, new Set()]));
+  for (const { from, to } of refs) {
+    if (from.table === to.table) continue;
+    outgoing.get(from.table).add(to.table);
+    incoming.get(to.table).add(from.table);
+  }
+  return { outgoing, incoming };
+}
+
+// Walk both directions in linear time and keep deep schemas off the JS call stack.
+function cyclicComponents({ outgoing, incoming }) {
+  const visited = new Set(), order = [];
+  for (const table of outgoing.keys()) {
+    if (visited.has(table)) continue;
+    visited.add(table);
+    const stack = [[table, outgoing.get(table).values()]];
+    while (stack.length) {
+      const [current, neighbors] = stack.at(-1);
+      const next = neighbors.next();
+      if (next.done) {
+        order.push(current);
+        stack.pop();
+      } else if (!visited.has(next.value)) {
+        visited.add(next.value);
+        stack.push([next.value, outgoing.get(next.value).values()]);
+      }
+    }
+  }
+  const components = [];
+  visited.clear();
+  for (const table of order.reverse()) {
+    if (visited.has(table)) continue;
+    const group = [], stack = [table];
+    visited.add(table);
+    while (stack.length) {
+      const current = stack.pop();
+      group.push(current);
+      for (const next of incoming.get(current)) {
+        if (visited.has(next)) continue;
+        visited.add(next);
+        stack.push(next);
+      }
+    }
+    if (group.length > 1) components.push(group);
+  }
+  return components;
+}
+
+function relationViews(doc, layout, unique, groups = keyGroups(doc)) {
+  const explicitUnique = new Set(doc.validRefs.filter(ref => ref.op === "-").map(ref => JSON.stringify([ref.from.table, groupKey(ref.from)])));
+  return doc.validRefs.map(ref => {
     const settings = layout.wires.find(w => sameWire(w,ref));
-    const reverse = ref.op !== "-" && !settings?.many && inferredReverse(ref,unique);
+    const reverse = ref.op !== "-" && !settings?.many && inferredReverse(ref,unique,groups);
     const child = reverse ? ref.to : ref.from, parent = reverse ? ref.from : ref.to;
-    const childUnique = unique.get(child.table).has(child.column) || explicitUnique.has(JSON.stringify([child.table, child.column]));
+    const childUnique = isUnique(child,unique,groups) || explicitUnique.has(JSON.stringify([child.table, groupKey(child)]));
     const one = ref.op === "-" || (!settings?.many && childUnique);
     return { ref, settings, child, parent, one };
   });
@@ -97,7 +192,63 @@ function wireGeometry(from, to, fromY, toY, via, arrowAtStart) {
   return { path, tip:`M ${tailX} ${tip.y - 4} L ${tip.x} ${tip.y} L ${tailX} ${tip.y + 4}` };
 }
 
-module.exports = { readWires, editWires, sameWire, inferredReverse, relationViews, wirePath, wireGeometry };
+module.exports = { endpointColumns, endpointText, endpointLabel, wireFields, operationEnds, keyGroups, readWires, editWires, sameWire, inferredReverse, inspectReferences, tableGraph, cyclicComponents, relationViews, wirePath, wireGeometry };
+
+};
+dbdrawModules["./validate"] = (module, require) => {
+"use strict";
+
+const { inspectReferences, tableGraph, cyclicComponents, endpointColumns, endpointLabel } = require("./wires");
+const { indexPrefixes, primaryColumns } = require("./indexes");
+
+function validate(doc, references = inspectReferences(doc)) {
+  const issues = [];
+  const foreign = new Map(doc.tables.map(t => [t.name, new Map()]));
+  for (const { from } of doc.refs) foreign.get(from.table)?.set(JSON.stringify(endpointColumns(from)),endpointColumns(from));
+
+  for (const { ref, missing } of references.broken) {
+    const { columns } = references;
+    const endpoints = [ref.from,ref.to].flatMap(end => endpointColumns(end).map(column => ({ table:end.table,column })));
+    const present = endpoints.find(end => columns.get(end.table)?.has(end.column));
+    const table = present?.table ?? endpoints.find(end => columns.has(end.table))?.table;
+    const details = missing.map(end => columns.has(end.table)
+      ? "колонка «" + end.table + "." + end.column + "»"
+      : "таблица «" + end.table + "» (колонка «" + end.column + "»)").join(", ");
+    issues.push({ level:"error", code:"broken-reference",
+      ...(table !== undefined ? { table } : {}), ...(present ? { column:present.column } : {}),
+      message:`Строка ${ref.line.n}. Битая ссылка Ref ${endpointLabel(ref.from)} → ${endpointLabel(ref.to)}. Не найден объект: ${details}.` });
+  }
+  for (const group of cyclicComponents(tableGraph(doc.tables,references.valid))) {
+    for (const table of group) issues.push({ level:"error", code:"cyclic-reference", table,
+      message:`Таблица «${table}» входит в цикл зависимостей Ref из ${group.length} таблиц.` });
+  }
+  for (const table of doc.tables) {
+    const hasPK = table.primary || primaryColumns(table).length > 0;
+    if (!hasPK) issues.push({ level:"warn", code:"missing-primary-key", table:table.name,
+      message:`У таблицы «${table.name}» нет первичного ключа.` });
+    const keys = foreign.get(table.name);
+    const referenced = new Set([...keys.values()].flat());
+    for (const col of table.columns) {
+      if (col.attrs.some(a => a.key === "fk") && !referenced.has(col.name)) {
+        keys.set(JSON.stringify([col.name]),[col.name]);
+      }
+    }
+    if (!keys.size) continue;
+    const indexed = indexPrefixes(table);
+    const known = references.columns.get(table.name);
+    for (const columns of keys.values()) {
+      if (indexed.has(JSON.stringify(columns))) continue;
+      const present = columns.filter(column => known.has(column));
+      const message = columns.length === 1
+        ? `Внешний ключ «${table.name}.${columns[0]}» не является первой колонкой ни одного индекса.`
+        : `Для внешнего ключа «${table.name}.(${columns.join(", ")})» нужен индекс с этими первыми колонками в том же порядке.`;
+      for (const column of present) issues.push({ level:"warn", code:"unindexed-foreign-key", table:table.name,column,message });
+    }
+  }
+  return issues;
+}
+
+module.exports = { validate };
 
 };
 dbdrawModules["./names"] = (module, require) => {
@@ -108,17 +259,47 @@ function writeName(name, quoted = false) {
   if (!name.trim() || /["\r\n\x00-\x1f]/.test(name)) throw Error("Недопустимое имя.");
   return !quoted && new RegExp("^" + ident + "$", "u").test(name) ? name : '"' + name + '"';
 }
-module.exports = { ident, unquote, writeName };
+const columnList = ident + "(?:\\s*,\\s*" + ident + ")*";
+function parseColumns(value) {
+  if (!new RegExp("^\\s*" + columnList + "\\s*$","u").test(value)) throw Error("Введите имена колонок через запятую.");
+  return [...value.matchAll(new RegExp(ident,"gu"))].map(match => unquote(match[0]));
+}
+
+const tableIdent = ident + "(?:\\s*\\.\\s*" + ident + ")*";
+const domainOf = name => name.includes(".") ? name.slice(0,name.indexOf(".")) : "";
+
+function readTableName(value) {
+  return [...value.matchAll(new RegExp(ident,"gu"))].map(match => unquote(match[0])).join(".");
+}
+
+function writeTableName(name, quoted = false) {
+  const parts = name.split(".");
+  if (parts.some(part => !part.trim())) throw Error("Проверьте имя таблицы и домена.");
+  return quoted ? writeName(name,true) : parts.map(part => writeName(part)).join(".");
+}
+
+function assignDomain(name, input) {
+  const raw = input.trim();
+  const domain = unquote(raw);
+  if (raw && (!new RegExp("^" + ident + "$","u").test(raw) || domain.includes(".") || !domain.trim() ||
+      /[\x00-\x1f]/.test(domain))) {
+    throw Error("Введите один идентификатор домена. Имя с пробелом или дефисом заключите в двойные кавычки.");
+  }
+  const rest = name.slice(name.indexOf(".") + 1);
+  return domain ? domain + "." + rest : rest;
+}
+
+module.exports = { ident, unquote, writeName, tableIdent, readTableName, writeTableName, domainOf, assignDomain, columnList, parseColumns };
 
 };
 dbdrawModules["./indexes"] = (module, require) => {
 "use strict";
-const { ident, unquote, writeName } = require("./names");
+const { ident, unquote, writeName, columnList } = require("./names");
 
-const list = ident + "(?:\\s*,\\s*" + ident + ")*";
+const list = columnList;
 const input = new RegExp("^\\s*(" + ident + ")\\s*=\\s*(" + list + ")\\s*$", "u");
 const entry = new RegExp("^\\s*(?:\\(\\s*(" + list + ")\\s*\\)|(" + ident + "))\\s*\\[([^\\r\\n]*)\\]\\s*$", "du");
-const setting = /\s*(?:name\s*:\s*('(?:\\.|[^'\\])*')|(unique))\s*(,|$)/iy;
+const setting = /\s*(?:name\s*:\s*('(?:\\.|[^'\\])*')|(unique|pk))\s*(,|$)/iy;
 function fields(value) {
   return [...value.matchAll(new RegExp(ident,"gu"))];
 }
@@ -131,13 +312,15 @@ function formatIndexColumns(index) {
   return index.columns.map(n => writeName(n)).join(",");
 }
 function formatIndex(index) {
-  return writeName(index.name) + "=" + formatIndexColumns(index);
+  return (index.name ? writeName(index.name) + "=" : "") + formatIndexColumns(index);
 }
 function indexDBML(index) {
   const cols = index.columns.map(n => writeName(n));
-  const name = "'" + index.name.replace(/['\\]/g,"\\$&") + "'";
-  return (cols.length === 1 ? cols[0] : "(" + cols.join(", ") + ")") +
-    " [name: " + name + (index.unique ? ", unique" : "") + "]";
+  const attrs = [];
+  if (index.name) attrs.push("name: '" + index.name.replace(/['\\]/g,"\\$&") + "'");
+  if (index.primary) attrs.push("pk");
+  else if (index.unique) attrs.push("unique");
+  return (cols.length === 1 ? cols[0] : "(" + cols.join(", ") + ")") + " [" + attrs.join(", ") + "]";
 }
 function indexInsertion(table, indexes, eol) {
   const indent = table.columns[0]?.indent ?? "  ";
@@ -155,26 +338,29 @@ function readIndex(code, line, fail) {
   const group = m[1] === undefined ? 2 : 1;
   const offset = line.start + m.indices[group][0];
   const ids = fields(m[group]);
-  let name, unique = false;
+  let name, unique = false, primary = false;
   setting.lastIndex = 0;
   while (setting.lastIndex < m[3].length) {
     const s = setting.exec(m[3]);
-    if (!s || (s[3] && setting.lastIndex === m[3].length)) fail("Проверьте параметры индекса name и unique.");
+    if (!s || (s[3] && setting.lastIndex === m[3].length)) fail("Проверьте параметры индекса name, unique и pk.");
     if (s[1]) {
       if (name !== undefined) fail("Повторное имя индекса.");
       name = s[1].slice(1,-1).replace(/\\(['\\])/g,"$1");
+    } else if (s[2].toLowerCase() === "pk") {
+      if (primary) fail("Повторный параметр pk.");
+      primary = true;
     } else {
       if (unique) fail("Повторный параметр unique.");
       unique = true;
     }
   }
-  if (!name) fail("Задайте имя индекса в параметре name.");
-  return { name, unique, columns:ids.map(v => unquote(v[0])), line,
+  if (!name && !primary) fail("Задайте имя индекса в параметре name.");
+  return { name:name ?? "", unique, ...(primary ? { primary } : {}), columns:ids.map(v => unquote(v[0])), line,
     range:[line.start + code.search(/\S/), line.start + code.trimEnd().length],
     spans:ids.map(v => [offset + v.index, offset + v.index + v[0].length]) };
 }
 function validateIndex(table, index, previous) {
-  writeName(index.name);
+  if (!index.primary || index.name) writeName(index.name);
   if (table.indexes.some(other => other !== previous && other.name === index.name)) throw Error("Имя индекса уже занято: " + index.name);
   if (!index.columns.length) throw Error("Выберите хотя бы одну колонку.");
   for (const name of index.columns) {
@@ -182,7 +368,25 @@ function validateIndex(table, index, previous) {
   }
   if (new Set(index.columns).size !== index.columns.length) throw Error("Колонка повторяется в индексе " + index.name + ".");
 }
-module.exports = { parseIndexInput, formatIndex, formatIndexColumns, indexDBML, indexInsertion, readIndex, validateIndex };
+function primaryColumns(table) {
+  return table.indexes.find(index => index.primary)?.columns ??
+    table.columns.filter(col => col.attrs.some(a => a.key === "pk")).map(col => col.name);
+}
+function keyColumns(table) {
+  const primary = primaryColumns(table);
+  return [...(primary.length ? [primary] : []),
+    ...table.columns.filter(col => col.attrs.some(a => a.key === "unique")).map(col => [col.name]),
+    ...table.indexes.filter(index => index.unique && !index.primary).map(index => index.columns)];
+}
+function indexPrefixes(table) {
+  const prefixes = new Set();
+  for (const key of [...keyColumns(table), ...table.indexes.map(index => index.columns)]) {
+    for (let i = 1; i <= key.length; i++) prefixes.add(JSON.stringify(key.slice(0,i)));
+  }
+  return prefixes;
+}
+module.exports = { parseIndexInput, formatIndex, formatIndexColumns, indexDBML, indexInsertion,
+  readIndex, validateIndex, primaryColumns, keyColumns, indexPrefixes };
 
 };
 dbdrawModules["./stickies"] = (module, require) => {
@@ -274,17 +478,19 @@ module.exports = { readSticky, editSticky };
 };
 dbdrawModules["./schema"] = (module, require) => {
 "use strict";
+const { validate } = require("./validate");
+const { inspectReferences } = require("./wires");
 const { readSticky } = require("./stickies");
 
 // Spans use offsets in the complete Markdown note, including its original EOLs.
-const { ident, unquote, writeName } = require("./names");
-const { readIndex, validateIndex } = require("./indexes");
+const { ident, unquote, writeName, tableIdent, readTableName, columnList } = require("./names");
+const { readIndex, validateIndex, keyColumns } = require("./indexes");
 const sqlType = '(?:"[^"\\r\\n]+"|[\\p{L}_][\\p{L}\\p{N}_.$]*(?:\\([\\d\\s,]+\\))?(?:\\[\\])*)';
 const rx = (source, flags = "") => new RegExp(source, "dui" + flags);
-const tableLine = rx("^\\s*Table\\s+(" + ident + ")\\s*\\{\\s*$");
+const tableLine = rx("^\\s*Table\\s+(" + tableIdent + ")(?:\\s*\\[\\s*(pk)\\s*\\])?\\s*\\{\\s*$");
 const colLine = rx("^(\\s*)(" + ident + ")\\s+(" + sqlType + ")(?:\\s*\\[(.*)\\])?\\s*$");
 const noteSetting = /^\s*note\s*:\s*('(?:\\.|[^'\\])*')\s*$/di;
-const endpoint = "(" + ident + ")\\s*\\.\\s*(" + ident + ")";
+const endpoint = "(" + tableIdent + ")\\s*\\.\\s*(" + "(?:" + ident + "|\\(\\s*" + columnList + "\\s*\\)))";
 const refLine = rx("^\\s*Ref\\s*:\\s*" + endpoint + "\\s*([><-])\\s*" + endpoint + "\\s*$");
 const inlineRef = rx("^ref\\s*:\\s*([><-])\\s*" + endpoint + "$");
 
@@ -353,12 +559,21 @@ function readNote(match, base) {
   return { text: match[1].slice(1, -1).replace(/\\(['\\])/g, "$1"), range: span(match, 1, base) };
 }
 function point(m, group, base) {
-  return {
-    table: unquote(m[group]), column: unquote(m[group + 1]),
-    tableSpan: span(m, group, base), colSpan: span(m, group + 1, base)
-  };
+  const table = readTableName(m[group]);
+  const columnSpan = span(m,group+1,base);
+  const value = m[group+1];
+  if (value[0] !== "(") return { table, column:unquote(value), tableSpan:span(m,group,base), colSpan:columnSpan };
+  const fields = [...value.matchAll(new RegExp(ident,"gu"))];
+  const columns = fields.map(field => unquote(field[0]));
+  const colSpans = fields.map(field => [columnSpan[0]+field.index,columnSpan[0]+field.index+field[0].length]);
+  return { table, column:columns[0], ...(columns.length > 1 ? { columns } : {}),
+    tableSpan:span(m,group,base), colSpan:columnSpan, colSpans };
 }
 function relation(left, op, right, line, opSpan, attr) {
+  const a = left.columns ?? [left.column], b = right.columns ?? [right.column];
+  if (a.length !== b.length || new Set(a).size !== a.length || new Set(b).size !== b.length) {
+    throw new DiagramError(line.n, "Укажите одинаковое число неповторяющихся колонок с обеих сторон Ref.");
+  }
   const reverse = op === "<" || (op === "-" && !attr);
   return { from: reverse ? right : left, to: reverse ? left : right, op, opSpan, line, attr };
 }
@@ -383,9 +598,9 @@ function parseNote(text) {
       }
       const m = tableLine.exec(code);
       if (m) {
-        const name = unquote(m[1]);
+        const name = readTableName(m[1]);
         if (tables.some(t => t.name === name)) fail("Повторное имя таблицы " + name);
-        table = { name, nameSpan: span(m, 1, line.start), line, columns: [], indexes: [] };
+        table = { name, primary:!!m[2], nameSpan: span(m, 1, line.start), line, columns: [], indexes: [] };
         tables.push(table);
         continue;
       }
@@ -394,7 +609,6 @@ function parseNote(text) {
         refs.push(relation(point(r, 1, line.start), r[3], point(r, 4, line.start), line, span(r, 3, line.start)));
         continue;
       }
-      if (/^\s*ref\b/i.test(code) && /\.\s*\(/.test(code)) fail("Составной внешний ключ пока доступен только в тексте.");
       fail("Ожидалось Table имя { или Ref: таблица.поле > таблица.поле. Другие конструкции откройте в тексте.");
     }
     if (table.indexBlock && !table.indexBlock.close) {
@@ -408,6 +622,10 @@ function parseNote(text) {
       continue;
     }
     if (code.trim() === "}") {
+      const primaryIndexes = table.indexes.filter(index => index.primary);
+      if (primaryIndexes.length > 1 || (primaryIndexes.length && table.columns.some(c => c.attrs.some(a => a.key === "pk")))) {
+        fail("У таблицы может быть только один первичный ключ.");
+      }
       for (const index of table.indexes) {
         try { validateIndex(table, index, index); }
         catch (err) { throw new DiagramError(index.line.n, err.message); }
@@ -457,7 +675,7 @@ function parseNote(text) {
         refs.push(relation({ table: table.name, column: name }, r[1], point(r, 2, start), line, span(r, 1, start), attr));
       } else {
         const key = value.toLowerCase().replace(/\s+/g, " ").replace(/^primary key$/, "pk");
-        if (!["pk", "unique", "not null", "null", "increment"].includes(key)) fail("Параметр «" + value + "» пока доступен только в тексте.");
+        if (!["pk", "unique", "not null", "null", "increment", "fk"].includes(key)) fail("Параметр «" + value + "» пока доступен только в тексте.");
         attr.key = key;
       }
       col.attrs.push(attr);
@@ -465,27 +683,17 @@ function parseNote(text) {
     if (!col.attrs.length) fail("Проверьте список параметров колонки.");
   }
   if (table) throw new DiagramError(table.line.n, "Закройте таблицу " + table.name + " символом }.");
-  for (const ref of refs) {
-    for (const p of [ref.from, ref.to]) {
-      if (!tables.find(t => t.name === p.table)?.columns.some(c => c.name === p.column)) {
-        throw new DiagramError(ref.line.n, "Нет колонки " + p.table + "." + p.column);
-      }
-    }
-  }
-  return { text, block, tables, refs, notes, eol: text.slice(block.open.start, block.open.end).endsWith("\r\n") ? "\r\n" : "\n" };
+  const doc = { text, block, tables, refs, notes, eol: text.slice(block.open.start, block.open.end).endsWith("\r\n") ? "\r\n" : "\n" };
+  const references = inspectReferences(doc);
+  doc.validRefs = references.valid;
+  doc.diagnostics = validate(doc,references);
+  return doc;
 }
 
 // Single-column candidate keys bound the number of referencing rows per parent.
 function uniqueColumns(doc) {
-  const result = new Map();
-  for (const table of doc.tables) {
-    const columns = new Set(table.columns.filter(c => c.attrs.some(a => a.key === "unique")).map(c => c.name));
-    const pk = table.columns.filter(c => c.attrs.some(a => a.key === "pk"));
-    if (pk.length === 1) columns.add(pk[0].name);
-    for (const index of table.indexes) if (index.unique && index.columns.length === 1) columns.add(index.columns[0]);
-    result.set(table.name, columns);
-  }
-  return result;
+  return new Map(doc.tables.map(table => [table.name,
+    new Set(keyColumns(table).filter(columns => columns.length === 1).map(columns => columns[0]))]));
 }
 module.exports = { uniqueColumns, parseNote, writeName, validType, DiagramError };
 
@@ -495,10 +703,11 @@ dbdrawModules["./edits"] = (module, require) => {
 "use strict";
 
 const { parseNote, writeName, validType, uniqueColumns } = require("./schema");
-const { inferredReverse, sameWire } = require("./wires");
+const { endpointColumns, endpointText, operationEnds, keyGroups, inferredReverse, sameWire } = require("./wires");
+const { writeTableName } = require("./names");
 const { editSticky } = require("./stickies");
 
-const { indexDBML, indexInsertion, validateIndex } = require("./indexes");
+const { indexDBML, indexInsertion, validateIndex, primaryColumns } = require("./indexes");
 
 function applyEdit(doc, op) {
   if (op.noteId !== undefined) {
@@ -517,7 +726,12 @@ function applyEdit(doc, op) {
     throw Error("Колонка была изменена.");
   }
   const encode = (name, range) => writeName(name, text[range[0]] === '"');
-  function rename(range) { if (range) put(range, encode(op.name, range)); }
+  function rename(range) {
+    if (!range) return;
+    const original = text.slice(...range);
+    const value = op.kind === "renameTable" ? writeTableName(op.name,/^"[^"]+"$/.test(original)) : encode(op.name,range);
+    put(range,value);
+  }
   function addAttr(column, value) {
     if (column.settings) insert(column.attrs.at(-1).range[1], ", " + value);
     else insert(column.typeSpan[1], " [" + value + "]");
@@ -533,7 +747,7 @@ function applyEdit(doc, op) {
     removeAttr(owner, ref.attr);
   }
   function matches(p) {
-    return p.table === op.table && (op.kind !== "dropColumn" || p.column === op.column);
+    return p.table === op.table && (op.kind !== "dropColumn" || endpointColumns(p).includes(op.column));
   }
   function removeIndexes(removed) {
     if (!removed.length) return;
@@ -543,6 +757,25 @@ function applyEdit(doc, op) {
     else for (const item of removed) put([item.line.start, item.line.end], "");
   }
   switch (op.kind) {
+    case "setPrimary": {
+      const columns = op.columns;
+      const previous = table.indexes.find(index => index.primary);
+      const current = primaryColumns(table);
+      if (columns.length === current.length && columns.every((column,i) => column === current[i])) break;
+      const key = { name:previous?.name ?? "", columns, primary:true };
+      if (columns.length) {
+        validateIndex(table,key,previous);
+        if (previous) put(previous.range,indexDBML(key));
+        else {
+          const change = indexInsertion(table,[key],eol);
+          insert(change.at,change.text);
+        }
+      } else if (previous) removeIndexes([previous]);
+      for (const column of table.columns) for (const attr of column.attrs) {
+        if (attr.key === "pk") removeAttr(column,attr);
+      }
+      break;
+    }
     case "addIndex":
     case "editIndex":
     case "dropIndex": {
@@ -582,7 +815,7 @@ function applyEdit(doc, op) {
       if (tables.some(t => t.name === op.name)) throw Error("Имя таблицы уже занято.");
       const at = doc.block.close.start;
       const blank = tables.length && !text.slice(0, at).endsWith(eol + eol) ? eol : "";
-      insert(at, blank + "Table " + writeName(op.name) + " {" + eol + "}" + eol);
+      insert(at, blank + "Table " + writeTableName(op.name) + " {" + eol + "}" + eol);
       break;
     }
     case "addColumn": {
@@ -600,7 +833,10 @@ function applyEdit(doc, op) {
         if (name === col.name) rename(index.spans[i]);
       });
       for (const ref of refs) for (const p of [ref.from, ref.to]) {
-        if (p.table === table.name && p.column === col.name) rename(p.colSpan);
+        if (p.table !== table.name) continue;
+        endpointColumns(p).forEach((column,i) => {
+          if (column === col.name) rename(p.colSpans?.[i] ?? p.colSpan);
+        });
       }
       break;
     case "setType":
@@ -616,29 +852,30 @@ function applyEdit(doc, op) {
       break;
     }
     case "link": {
-      let from = { table:table.name, column:col.name };
-      let to = { table:op.targetTable, column:op.targetColumn };
-      if (!tables.find(t => t.name === to.table)?.columns.some(c => c.name === to.column)) throw Error("Нет целевой колонки.");
-      if (inferredReverse({from,to}, uniqueColumns(doc))) [from,to] = [to,from];
+      let { from,to } = operationEnds(op);
+      const valid = (end, owner) => owner && endpointColumns(end).every(column => owner.columns.some(c => c.name === column));
+      const left = endpointColumns(from), right = endpointColumns(to);
+      if (!left.length || left.length !== right.length || new Set(left).size !== left.length || new Set(right).size !== right.length) {
+        throw Error("Укажите одинаковое число неповторяющихся колонок.");
+      }
+      if (!valid(from,table) || !valid(to,tables.find(t => t.name === to.table))) throw Error("Нет колонки связи.");
+      if (!op.exactDirection && inferredReverse({from,to}, uniqueColumns(doc),keyGroups(doc))) [from,to] = [to,from];
       if (refs.some(r => sameWire(r,{from,to}) || sameWire(r,{from:to,to:from}))) throw Error("Такая связь уже есть.");
-      insert(doc.block.close.start, "Ref: " + writeName(from.table) + "." + writeName(from.column) + " > " +
-        writeName(to.table) + "." + writeName(to.column) + eol);
+      insert(doc.block.close.start, "Ref: " + endpointText(from) + " > " + endpointText(to) + eol);
       break;
     }
     case "cardinality":
     case "unlink": {
-      const ref = refs.find(r => (op.offset === undefined || r.opSpan[0] === op.offset) && r.from.table === table.name && r.from.column === op.column &&
-        r.to.table === op.targetTable && r.to.column === op.targetColumn);
+      const ref = refs.find(r => (op.offset === undefined || r.opSpan[0] === op.offset) && sameWire(r,operationEnds(op)));
       if (!ref) throw Error("Связь была изменена.");
       if (op.kind === "unlink") { removeRef(ref); break; }
       const leftWasFK = ref.op === ">" || (ref.op === "-" && !!ref.attr);
       const leftIsFK = leftWasFK !== !!op.reverse;
       const sign = op.one ? "-" : (leftIsFK ? ">" : "<");
-      const endpoint = p => writeName(p.table) + "." + writeName(p.column);
       const child = op.reverse ? ref.to : ref.from, parent = op.reverse ? ref.from : ref.to;
       if (op.one && ref.attr && !leftIsFK) {
         removeRef(ref);
-        insert(doc.block.close.start, "Ref: " + endpoint(parent) + " - " + endpoint(child) + eol);
+        insert(doc.block.close.start, "Ref: " + endpointText(parent) + " - " + endpointText(child) + eol);
       } else {
         if (op.one && !ref.attr && leftIsFK) {
           const from = [ref.from.tableSpan[0], ref.from.colSpan[1]];
@@ -694,6 +931,7 @@ dbdrawModules["./layout"] = (module, require) => {
 "use strict";
 
 const { readWires, editWires } = require("./wires");
+const { domainOf } = require("./names");
 
 const PALETTE = ["#576dd1", "#318775", "#a46935", "#9665ad", "#b25766", "#4683af"];
 const STICKY_COLOR = "#cfaa32";
@@ -703,6 +941,14 @@ darkAccents.set(STICKY_COLOR, "#b6a260");
 const accentColor = (color, dark) => dark ? darkAccents.get(color.toLowerCase()) ?? color : color;
 const WIDTH = 272, HEAD = 46, ROW = 32, FOOT = 33;
 const DEFAULT_LIMITS = { columns: 10, indexes: 5 };
+function domainsEnabled(doc, layout) {
+  return layout.domainColoring?.enabled ?? doc.tables.some(table => domainOf(table.name) !== "");
+}
+function domainPalette(doc, layout) {
+  const names = domainsEnabled(doc,layout)
+    ? [...new Set(doc.tables.map(t => domainOf(t.name)).filter(Boolean))].sort() : [];
+  return new Map(names.map((name,i) => [name, PALETTE[i % PALETTE.length]]));
+}
 function readLimits(value = {}) {
   if (!value || typeof value !== "object" || Array.isArray(value)) throw Error("Неверные свойства холста.");
   const limits = { columns: value.columns ?? DEFAULT_LIMITS.columns, indexes: value.indexes ?? DEFAULT_LIMITS.indexes };
@@ -727,8 +973,13 @@ function decodeLayout(raw) {
   if (data?.version !== 1) throw Error("Неизвестный формат файла раскладки.");
   const stack = data.stack ?? [];
   if (!Array.isArray(stack) || !stack.every(key => typeof key === "string")) throw Error("Неверный порядок карточек.");
+  const domainColoring = data.domainColoring;
+  if (domainColoring !== undefined && (domainColoring?.mode !== "domain" || typeof domainColoring.enabled !== "boolean")) {
+    throw Error("Неверные настройки раскраски по домену.");
+  }
   return { tables: readPositions(data.tables), notes: readPositions(data.notes ?? {}), stack,
-    wires:readWires(data.wires), limits:readLimits(data.limits) };
+    wires:readWires(data.wires), limits:readLimits(data.limits),
+    domainColoring:domainColoring && { enabled:domainColoring.enabled, mode:domainColoring.mode } };
 }
 // Back to front. Objects added in the Markdown source appear above the saved cards.
 function cardOrder(doc, stack) {
@@ -755,12 +1006,29 @@ function layoutChange(raw, doc, op, position) {
   const layout = sticky ? groups.notes : groups.tables;
   const name = op.noteId ?? (op.kind === "addTable" ? op.name : op.table);
   const key = (sticky ? "note:" : "table:") + name;
-  const wires = editWires(groups.wires, op);
+  let wires = editWires(groups.wires, op);
   const wiresChanged = wires !== groups.wires;
-  if (op.kind === "layout" && op.limits) {
-    const limits = readLimits(op.limits);
-    if (limits.columns === groups.limits.columns && limits.indexes === groups.limits.indexes) return raw;
+  if (op.kind === "layout" && op.arrangement) {
+    const { tables, notes } = op.arrangement;
+    if (!tables.length && !notes.length) return raw;
+    for (const { name,x,y,color } of tables) groups.tables[name] = { x,y,color };
+    for (const { name,x,y,color } of notes) groups.notes[name] = { x,y,color };
+    const moves = new Map(tables.map(move => [move.name,move]));
+    wires = wires.map(wire => {
+      if (!wire.via) return wire;
+      const from = moves.get(wire.from.table), to = moves.get(wire.to.table);
+      if (!from && !to) return wire;
+      const dx = ((from?.dx ?? 0) + (to?.dx ?? 0))/2;
+      const dy = ((from?.dy ?? 0) + (to?.dy ?? 0))/2;
+      return { ...wire, via:{ x:wire.via.x+dx, y:wire.via.y+dy } };
+    });
+  } else if (op.kind === "layout" && (op.limits || op.domainColoring !== undefined)) {
+    const limits = op.limits ? readLimits(op.limits) : groups.limits;
+    const sameLimits = limits.columns === groups.limits.columns && limits.indexes === groups.limits.indexes;
+    const sameColoring = op.domainColoring === undefined || op.domainColoring === groups.domainColoring?.enabled;
+    if (sameLimits && sameColoring) return raw;
     groups.limits = limits;
+    if (!sameColoring) groups.domainColoring = { enabled:op.domainColoring, mode:"domain" };
   } else if (op.kind === "layout" && op.layer) {
     const order = cardOrder(doc, groups.stack);
     const i = order.indexOf(key);
@@ -795,10 +1063,180 @@ function layoutChange(raw, doc, op, position) {
   if (groups.stack.length) data.stack = groups.stack;
   if (wires.length) data.wires = wires;
   if (groups.limits.columns !== DEFAULT_LIMITS.columns || groups.limits.indexes !== DEFAULT_LIMITS.indexes) data.limits = groups.limits;
+  if (groups.domainColoring !== undefined) data.domainColoring = groups.domainColoring;
   return JSON.stringify(data, null, 2) + "\n";
 }
-module.exports = { WIDTH, HEAD, ROW, FOOT, PALETTE, STICKY_COLOR, accentColor, readLimits, decodeLayout, cardOrder, positions, layoutChange };
+module.exports = { WIDTH, HEAD, ROW, FOOT, PALETTE, STICKY_COLOR, accentColor, domainsEnabled, domainPalette, readLimits, decodeLayout, cardOrder, positions, layoutChange };
 
+
+};
+dbdrawModules["./auto-layout"] = (module, require) => {
+"use strict";
+
+const { WIDTH, HEAD, ROW, FOOT } = require("./layout");
+const { tableGraph, cyclicComponents } = require("./wires");
+
+function tableLayers(tables, refs) {
+  const { outgoing, incoming } = tableGraph(tables,refs);
+  const weights = new Map(tables.map(table => [table.name,new Map()]));
+  for (const { from, to } of refs) {
+    const edges = weights.get(from.table);
+    edges.set(to.table,(edges.get(to.table) ?? 0) + 1);
+  }
+  const cut = [];
+  let cycles = cyclicComponents({ outgoing, incoming });
+  while (cycles.length) {
+    for (const component of cycles) {
+      const members = new Set(component);
+      let cheapest;
+      for (const from of component) for (const to of outgoing.get(from)) {
+        if (!members.has(to)) continue;
+        // Preserve the strongest table connection. Break ties by preferring forward alphabetical edges.
+        const cost = weights.get(from).get(to), backward = from > to;
+        const key = JSON.stringify([from,to]);
+        if (!cheapest || cost < cheapest.cost || (cost === cheapest.cost &&
+            (backward === cheapest.backward ? key < cheapest.key : backward))) {
+          cheapest = { from, to, cost, backward, key };
+        }
+      }
+      const { from, to, cost } = cheapest;
+      outgoing.get(from).delete(to);
+      incoming.get(to).delete(from);
+      cut.push({ from,to,cost });
+    }
+    cycles = cyclicComponents({ outgoing, incoming });
+  }
+  const ready = [...incoming.keys()].filter(name => !incoming.get(name).size);
+  const depth = new Map(tables.map(t => [t.name,0]));
+  const layers = [];
+  for (let i = 0; i < ready.length; i++) {
+    const from = ready[i], level = depth.get(from);
+    (layers[level] ??= []).push(from);
+    for (const to of outgoing.get(from)) {
+      depth.set(to,Math.max(depth.get(to),level + 1));
+      incoming.get(to).delete(from);
+      if (!incoming.get(to).size) ready.push(to);
+    }
+  }
+  return { layers:layers.map(layer => layer.sort()), cut };
+}
+
+function intersects(a,b) {
+  return a.x < b.x+b.width && b.x < a.x+a.width && a.y < b.y+b.height && b.y < a.y+a.height;
+}
+
+function closest(note, cards, position) {
+  const distance = card => {
+    const box = card[position];
+    return Math.hypot(note.x + note.width/2 - box.x - box.width/2,
+      note.y + note.height/2 - box.y - box.height/2);
+  };
+  return cards.reduce((best,card) => !best || distance(card) < distance(best) ? card : best,null);
+}
+
+function planArrangement(doc, layout, current, sizes, refs) {
+  const { layers, cut } = tableLayers(doc.tables,refs);
+  const tables = [], notes = [];
+  const source = new Map(doc.tables.map(table => [table.name,table]));
+  const placements = [];
+  const padding = 48;
+  let x = padding;
+  for (const layer of layers) {
+    let y = padding, width = WIDTH;
+    for (const name of layer) {
+      const before = current.get(name), size = sizes.get(name);
+      const height = size?.height || HEAD + FOOT + Math.min(source.get(name).columns.length,layout.limits.columns)*ROW;
+      const after = { x, y, width:size?.width || WIDTH, height };
+      placements.push({ before:{ ...before, width:after.width, height }, after });
+      if (before.x !== x || before.y !== y) {
+        tables.push({ name, x, y, color:before.color, dx:x-before.x, dy:y-before.y });
+      }
+      y += height + ROW;
+      width = Math.max(width,after.width);
+    }
+    x += width + ROW*3;
+  }
+
+  const obstacles = placements.map(card => card.after);
+  const attached = [];
+  for (const note of doc.notes) {
+    const before = { ...current.get(note), width:WIDTH, height:100, ...sizes.get(note) };
+    const previous = placements.filter(card => intersects(before,card.before));
+    const next = placements.filter(card => intersects(before,card.after));
+    const anchor = closest(before,previous,"before") ?? closest(before,next,"after");
+    if (anchor) attached.push({ note,before,anchor });
+    else obstacles.push(before);
+  }
+  for (const { note,before,anchor } of attached) {
+    const after = { ...before, x:Math.round(before.x + anchor.after.x - anchor.before.x),
+      y:Math.round(before.y + anchor.after.y - anchor.before.y) };
+    // Keep the offset from the table when it lands in free space.
+    for (;;) {
+      const blocking = obstacles.filter(box => intersects(after,box));
+      if (!blocking.length) break;
+      after.y = Math.ceil(Math.max(...blocking.map(box => box.y+box.height))) + ROW;
+    }
+    obstacles.push(after);
+    if (before.x !== after.x || before.y !== after.y) {
+      notes.push({ name:note.id, x:after.x, y:after.y, color:before.color });
+    }
+  }
+  const hasSavedPositions = doc.tables.some(t => Object.hasOwn(layout.tables,t.name)) ||
+    doc.notes.some(n => Object.hasOwn(layout.notes,n.id));
+  return { tables, notes, cut, confirm:hasSavedPositions && tables.length + notes.length > 3 };
+}
+
+module.exports = { tableLayers, planArrangement };
+
+};
+dbdrawModules["./highlight"] = (module, require) => {
+"use strict";
+
+const { endpointColumns } = require("./wires");
+
+function highlight(doc, relations, { query = "", table } = {}) {
+  const search = query.trim().toLowerCase();
+  const cards = new Set(), full = new Set(), rows = new Map(), wires = new Set(), matches = [];
+  const mark = (name,column) => {
+    cards.add(name);
+    if (!rows.has(name)) rows.set(name,new Set());
+    rows.get(name).add(column);
+  };
+  if (search) {
+    for (const table of doc.tables) {
+      const name = table.name.toLowerCase();
+      if (name.includes(search)) {
+        cards.add(table.name); full.add(table.name);
+        matches.push({table:table.name});
+      }
+      for (const col of table.columns) {
+        const column = col.name.toLowerCase();
+        if (column.includes(search) || `${name}.${column}`.includes(search) && !full.has(table.name)) {
+          mark(table.name,col.name);
+          matches.push({table:table.name,column:col.name});
+        }
+      }
+    }
+    for (const { ref } of relations) {
+      for (const end of [ref.from,ref.to]) {
+        if (full.has(end.table) || endpointColumns(end).some(column => rows.get(end.table)?.has(column))) {
+          wires.add(ref);
+          break;
+        }
+      }
+    }
+  } else if (table) {
+    cards.add(table);
+    for (const { ref } of relations) {
+      if (ref.from.table !== table && ref.to.table !== table) continue;
+      wires.add(ref);
+      for (const end of [ref.from,ref.to]) for (const column of endpointColumns(end)) mark(end.table,column);
+    }
+  }
+  return { active:Boolean(search || table), cards, full, rows, wires, matches };
+}
+
+module.exports = { highlight };
 
 };
 dbdrawModules["./storage"] = (module, require) => {
@@ -815,8 +1253,8 @@ async function readPair(vault, file) {
   const [text, raw] = await Promise.all([vault.read(file), side ? vault.read(side) : null]);
   return { text, raw };
 }
-function derive(before, op, position) {
-  const doc = parseNote(before.text);
+function derive(before, op, position, cached) {
+  const doc = cached?.text === before.text ? cached : parseNote(before.text);
   const raw = layoutChange(before.raw, doc, op, position);
   const text = (op.kind === "layout" || op.kind === "route") ? before.text : applyEdit(doc, op);
   return { text, raw };
@@ -850,6 +1288,9 @@ async function writePair(vault, file, before, after, ensureEditorClean = () => {
     if (before.text !== after.text) {
       ensureEditorClean(before.text);
       await swap(vault, file, before.text, after.text);
+    } else if (changedLayout) {
+      if (await vault.read(file) !== before.text) throw conflict();
+      ensureEditorClean(before.text);
     }
   } catch (error) {
     if (changedLayout) await writeLayout(vault, side, after.raw, before.raw);
@@ -863,12 +1304,14 @@ module.exports = { layoutPath, readPair, derive, same, writePair };
 dbdrawModules["./canvas"] = (module, require) => {
 "use strict";
 
-const { WIDTH, ROW, PALETTE, STICKY_COLOR, accentColor, cardOrder, positions } = require("./layout");
+const { WIDTH, ROW, PALETTE, STICKY_COLOR, accentColor, cardOrder, positions, domainPalette } = require("./layout");
+const { highlight } = require("./highlight");
+const { planArrangement } = require("./auto-layout");
 
-const { inferredReverse, relationViews, wireGeometry, wirePath } = require("./wires");
+const { endpointColumns, endpointLabel, wireFields, keyGroups, inferredReverse, relationViews, wireGeometry, wirePath } = require("./wires");
 const { uniqueColumns } = require("./schema");
-const { writeName } = require("./names");
-const { formatIndexColumns } = require("./indexes");
+const { writeName, domainOf } = require("./names");
+const { primaryColumns, formatIndexColumns } = require("./indexes");
 
 function element(parent, tag, cls, text) {
   const el = parent.ownerDocument.createElement(tag);
@@ -930,12 +1373,33 @@ function renderCanvas(root, options) {
   const layers = new Map(cardOrder(doc, layout.stack).map((key, i) => [key, String(i + 1)]));
   const cards = new Map(), rows = new Map();
   const scrollLists = [];
-  const primary = new Map(doc.tables.map(t => {
-    const pk = t.columns.filter(c => c.attrs.some(a => a.key === "pk"));
-    return [t.name, pk.length === 1 ? pk[0].name : null];
-  }));
-  const relations = relationViews(doc, layout);
-  const uniqueKeys = uniqueColumns(doc);
+  const domains = domainPalette(doc,layout);
+  const problems = preview ? [] : doc.diagnostics;
+  const byObject = new Map();
+  const problemKey = (table,column) => JSON.stringify([table,column]);
+  for (const { table, column, level, message } of problems) {
+    const key = problemKey(table,column);
+    if (!byObject.has(key)) byObject.set(key, { level, messages:[] });
+    const entry = byObject.get(key);
+    if (level === "error") entry.level = level;
+    entry.messages.push(message);
+  }
+  function markProblem(el, table, column) {
+    const issue = byObject.get(problemKey(table,column));
+    if (issue) {
+      el.dataset.problem = issue.level;
+      el.title = issue.messages.join("\n");
+    }
+  }
+  const primary = new Map(doc.tables.map(t => [t.name, primaryColumns(t)]));
+  const uniqueKeys = uniqueColumns(doc), compoundKeys = keyGroups(doc);
+  const relations = relationViews(doc, layout, uniqueKeys, compoundKeys);
+  const foreign = new Set(relations.flatMap(({ child }) =>
+    endpointColumns(child).map(column => problemKey(child.table,column))));
+  const filter = options.filter ?? {};
+  if (filter.table && !primary.has(filter.table)) filter.table = null;
+  let selection = highlight(doc,relations,preview ? {} : filter);
+  let resultIndex = -1;
   const camera = options.camera || { x: 0, y: 0, z: 1 };
   root.replaceChildren();
   const host = element(root, "div", "dbd " + (preview ? "dbd-preview" : "dbd-editor"));
@@ -972,7 +1436,30 @@ function renderCanvas(root, options) {
       if (finishStickyText && e.button === 0) e.preventDefault();
     };
   }
-  const viewport = element(host, "div", "dbd-viewport");
+  let search, searchStatus, previousResult, nextResult, clearSearch;
+  if (!preview) {
+    const bar = element(host,"div","dbd-search-bar");
+    search = element(bar,"input","dbd-search-input");
+    search.type = "search"; search.placeholder = "Найти таблицу или колонку";
+    search.setAttribute("aria-label","Найти таблицу или колонку");
+    search.value = filter.query ?? "";
+    search.oninput = () => { filter.query = search.value; filter.table = null; refreshHighlight(); };
+    search.onkeydown = e => {
+      if (e.isComposing) return;
+      if (e.key === "Enter" || e.key === "Escape") {
+        e.preventDefault(); e.stopPropagation();
+        if (e.key === "Escape") clearHighlight();
+        else goToResult(e.shiftKey ? -1 : 1);
+      }
+    };
+    searchStatus = element(bar,"span","dbd-search-status");
+    searchStatus.setAttribute("aria-live","polite");
+    previousResult = button(bar,"","↑","Предыдущий результат",() => goToResult(-1));
+    nextResult = button(bar,"","↓","Следующий результат",() => goToResult(1));
+    clearSearch = button(bar,"","×","Сбросить выделение",clearHighlight);
+  }
+  const workspace = element(host, "div", "dbd-workspace");
+  const viewport = element(workspace, "div", "dbd-viewport");
   const world = element(viewport, "div", "dbd-world");
   const wires = svg(world, "svg", { class: "dbd-wires", width: "1", height: "1", "aria-hidden": "true" });
   let zoomReadout;
@@ -1013,13 +1500,68 @@ function renderCanvas(root, options) {
     transform();
   }
   function locate(endpoint, right) {
-    const row = rows.get(endpoint.table).get(endpoint.column), p = pos.get(endpoint.table);
-    const card = cards.get(endpoint.table), list = row.parentElement;
+    const points = endpointColumns(endpoint).map(column => locateRow(endpoint.table,column,right));
+    return { x:points[0].x, y:points.reduce((sum,p) => sum+p.y,0)/points.length };
+  }
+  function locateRow(table, column, right) {
+    const row = rows.get(table).get(column), p = pos.get(table);
+    const card = cards.get(table), list = row.parentElement;
     let y = row.offsetTop + ROW / 2;
     if (list !== card) {
       y = list.offsetTop + Math.max(0, Math.min(list.clientHeight, y - list.scrollTop));
     }
     return { x: p.x + (right ? card.offsetWidth : 0), y: p.y + y };
+  }
+  function openProblem(issue) {
+    const card = cards.get(issue.table);
+    if (!card) { onSource(); return; }
+    const row = rows.get(issue.table)?.get(issue.column);
+    if (row && row.parentElement !== card) {
+      const list = row.parentElement;
+      list.scrollTop = Math.max(0,row.offsetTop + ROW / 2 - list.clientHeight / 2);
+    }
+    const p = pos.get(issue.table);
+    const y = row ? locate(issue,false).y : p.y + Math.min(card.offsetHeight,46) / 2;
+    camera.z = Math.max(camera.z,0.75);
+    camera.x = viewport.clientWidth / 2 - (p.x + card.offsetWidth / 2) * camera.z;
+    camera.y = viewport.clientHeight / 2 - y * camera.z;
+    transform();
+    if (row) drawWires();
+  }
+  function showHighlight() {
+    for (const [name,card] of cards) {
+      card.dataset.emphasis = selection.active ? (selection.cards.has(name) ? "strong" : "dim") : "";
+      if (typeof name !== "string") continue;
+      for (const [column,row] of rows.get(name)) {
+        const found = selection.rows.get(name)?.has(column);
+        row.dataset.emphasis = found ? "strong" : selection.active && selection.cards.has(name) &&
+          !selection.full.has(name) ? "dim" : "";
+      }
+    }
+    if (!searchStatus) return;
+    const count = selection.matches.length;
+    const hasQuery = Boolean(filter.query?.trim());
+    searchStatus.textContent = hasQuery ? (count ? `Результаты: ${resultIndex < 0 ? count : (resultIndex+1) + "/" + count}` : "Совпадений нет")
+      : filter.table ? "Связи · " + filter.table : "";
+    previousResult.hidden = nextResult.hidden = !hasQuery;
+    previousResult.disabled = nextResult.disabled = !count;
+    clearSearch.hidden = !selection.active && !search.value;
+  }
+  function refreshHighlight() {
+    selection = highlight(doc,relations,filter);
+    resultIndex = -1;
+    showHighlight(); drawWires();
+  }
+  function clearHighlight() {
+    filter.query = ""; filter.table = null; search.value = "";
+    refreshHighlight();
+  }
+  function goToResult(step) {
+    const count = selection.matches.length;
+    if (!count) return;
+    resultIndex = (resultIndex < 0 ? (step > 0 ? 0 : count-1) : (resultIndex+step+count)%count);
+    showHighlight();
+    openProblem(selection.matches[resultIndex]);
   }
   function drawWires() {
     const draft = wires.querySelector(".dbd-draft");
@@ -1032,6 +1574,9 @@ function renderCanvas(root, options) {
       const line = setAccent(svg(wires, "path", { class:"dbd-wire" }),source.color);
       const arrow = one ? null : setAccent(svg(wires, "path", { class:"dbd-wire dbd-arrow" }),source.color);
       const hit = preview ? null : svg(wires, "path", { class:"dbd-hit" });
+      for (const path of [line,arrow]) if (path) {
+        path.dataset.emphasis = selection.active ? (selection.wires.has(ref) ? "strong" : "dim") : "";
+      }
       function updatePath(via) {
         const { path, tip } = wireGeometry(from, to, locate(ref.from, false).y, locate(ref.to, false).y,
           via, one ? null : child === ref.from);
@@ -1041,10 +1586,10 @@ function renderCanvas(root, options) {
       }
       updatePath(settings?.via);
       if (preview) continue;
-      const label = p => p.table + "." + p.column;
+      const label = endpointLabel;
       svg(hit,"title").textContent = (one ? "Один к одному" : "Один ко многим") + " · " + label(parent) + " → " +
         label(child) + "\nПотяните линию, чтобы изменить изгиб";
-      const field = { table:ref.from.table, column:ref.from.column, targetTable:ref.to.table, targetColumn:ref.to.column };
+      const field = wireFields(ref);
       const mode = (props) => onEdit({ kind:"cardinality", ...field, offset:ref.opSpan[0], ...props });
       let dragged = false;
       hit.addEventListener("pointerdown", e => {
@@ -1066,13 +1611,16 @@ function renderCanvas(root, options) {
       const menu = e => {
         e.preventDefault(); e.stopPropagation();
         if (e.type === "click" && dragged) { dragged = false; return; }
-        const autoReverse = inferredReverse(ref, uniqueKeys);
+        const autoReverse = inferredReverse(ref, uniqueKeys, compoundKeys);
         const choices = [
           ["Определять по ключам", () => mode({one:false,reverse:autoReverse}), null, ref.op !== "-" && !settings?.many],
           ["Задать один к одному (1:1)", () => mode({one:true,reverse:child === ref.to}), null, ref.op === "-"]
         ];
-        const pkFrom = primary.get(ref.from.table) === ref.from.column;
-        const pkTo = primary.get(ref.to.table) === ref.to.column;
+        const hasPK = end => {
+          const key = primary.get(end.table), columns = endpointColumns(end);
+          return key.length === columns.length && key.every(column => columns.includes(column));
+        };
+        const pkFrom = hasPK(ref.from), pkTo = hasPK(ref.to);
         const candidates = pkFrom !== pkTo ? [pkFrom ? ref.to : ref.from] : [ref.from,ref.to];
         for (const end of candidates) {
           let side = "";
@@ -1198,8 +1746,14 @@ function renderCanvas(root, options) {
     card.style.left = p.x + "px"; card.style.top = p.y + "px";
     setAccent(card,p.color);
     card.dataset.table = name;
+    markProblem(card,name);
     card.style.zIndex = layers.get("table:" + name);
     const head = element(card, "div", "dbd-head");
+    const domainColor = domains.get(domainOf(name));
+    if (domainColor) {
+      head.classList.add("dbd-domain-head");
+      setAccent(head,domainColor);
+    }
     element(head, "span", "dbd-grip", "⠿");
     const heading = element(head, "div", "dbd-heading");
     editable(heading, "dbd-title", name, "Переименовать таблицу " + name,
@@ -1210,6 +1764,14 @@ function renderCanvas(root, options) {
         ["Индиго", "Зелёный", "Янтарный", "Сиреневый", "Розовый", "Синий"][i],
         () => onEdit({ kind: "layout", table: name }, { ...pos.get(name), color }), color]);
       choices.push(["Комментарий…", () => options.onComment({ table: name }, t.note?.text ?? "")]);
+      choices.push(["Составная связь…", () => options.onComposite(name, onEdit)]);
+      choices.push(["Первичный ключ…", () => options.onPrimary(name, onEdit)]);
+      choices.push(["Назначить домен…", () => options.onDomain(name, next =>
+        onEdit({ kind:"renameTable", table:name, name:next }))]);
+      choices.push(["Показать связи таблицы", () => {
+        if (filter.table === name) clearHighlight();
+        else { filter.query = ""; search.value = ""; filter.table = name; refreshHighlight(); }
+      }]);
       choices.push(...layerActions({ table:name }));
       choices.push(["Удалить таблицу", () => onEdit({ kind: "dropTable", table: name })]);
       bindCardMenu(card, head, "dbd-menu", "Действия с таблицей " + name, () => choices);
@@ -1224,22 +1786,25 @@ function renderCanvas(root, options) {
       const row = element(columns, "div", "dbd-row");
       rows.get(name).set(col.name, row);
       row.dataset.column = col.name;
+      markProblem(row,name,col.name);
       const keys = col.attrs.map(a => a.key);
-      const fk = relations.some(r => r.child.table === name && r.child.column === col.name);
+      const fk = keys.includes("fk") || foreign.has(problemKey(name,col.name));
+      const pk = primary.get(name).includes(col.name);
       const field = { table: name, column: col.name };
       const badges = element(row, "div", "dbd-constraints");
-      if (keys.includes("pk")) element(badges, "span", "dbd-key", "PK").title = "Первичный ключ";
+      if (pk) element(badges, "span", "dbd-key", "PK").title = "Первичный ключ";
       if (fk) element(badges, "span", "dbd-key", "FK").title = "Внешний ключ";
       if (keys.includes("unique")) element(badges, "span", "dbd-key", "UQ").title = "UNIQUE — уникальное значение";
-      editable(row, "dbd-col", col.name, "Имя колонки " + col.name,
+      const columnLabel = editable(row, "dbd-col", col.name, "Имя колонки " + col.name,
         next => onEdit({ kind: "renameColumn", ...field, name: next }), focus?.table === name && focus?.column === col.name);
+      if (row.title) columnLabel.title = row.title;
       editable(row, "dbd-type", col.type, "SQL-тип " + col.name,
         type => onEdit({ kind: "setType", ...field, type }), false);
-      const required = keys.includes("not null") || keys.includes("increment") || /^(small|big)?serial$/i.test(col.type) || (keys.includes("pk") && !keys.includes("null"));
+      const required = keys.includes("not null") || keys.includes("increment") || /^(small|big)?serial$/i.test(col.type) || (pk && !keys.includes("null"));
       const nullBadge = element(row, "span", required ? "dbd-required" : "dbd-nullable", required ? "NOT NULL" : "NULL");
       nullBadge.title = required ? "Обязательное поле" : "Допускается значение NULL";
       if (!preview) {
-        const choices = ["pk", "not null", "unique"].map(key => [
+        const choices = (t.indexes.some(index => index.primary) ? ["not null", "unique"] : ["pk", "not null", "unique"]).map(key => [
           key.toUpperCase(), () => onEdit({ kind: "toggle", ...field, key }), null, keys.includes(key)]);
         choices.push(["Комментарий…", () => options.onComment(field, col.note?.text ?? "")]);
         const dependent = t.indexes.filter(index => index.columns.includes(col.name)).length;
@@ -1281,22 +1846,26 @@ function renderCanvas(root, options) {
       const indexes = scrollList(section, "dbd-index-list", t.indexes.length, layout.limits.indexes, name, "Индексы");
       for (const index of t.indexes) {
         const row = element(indexes, "div", "dbd-index-row");
-        if (index.unique) element(row, "span", "dbd-index-ux", "UX").title = "Уникальный индекс";
+        if (index.primary) element(row, "span", "dbd-index-ux", "PK").title = "Первичный ключ";
+        else if (index.unique) element(row, "span", "dbd-index-ux", "UX").title = "Уникальный индекс";
         const definition = element(row, "span", "dbd-index-definition");
-        element(definition, "span", "dbd-index-name", writeName(index.name));
-        element(definition, "span", "dbd-index-equals", "=");
+        if (index.name) {
+          element(definition, "span", "dbd-index-name", writeName(index.name));
+          element(definition, "span", "dbd-index-equals", "=");
+        }
         element(definition, "span", "dbd-index-columns", formatIndexColumns(index));
         if (!preview) button(row, "dbd-menu", "⋯", "Действия с индексом " + index.name, e => onMenu(e, [
-          ["Изменить индекс…", () => options.onIndex(t, index)],
+          index.primary ? ["Изменить первичный ключ…", () => options.onPrimary(name,onEdit)] : ["Изменить индекс…", () => options.onIndex(t, index)],
           ["Удалить индекс", () => onEdit({ kind:"dropIndex", table:name, previous:index.name })]
         ]));
       }
     }
   }
-  function renderSticky(note) {
-    const p = pos.get(note);
+  function renderSticky(entry) {
+    const note = { ...entry };
+    const p = pos.get(entry);
     const card = element(world, "section", "dbd-card dbd-sticky");
-    cards.set(note, card);
+    cards.set(entry, card);
     card.dataset.note = note.id;
     card.style.zIndex = layers.get("note:" + note.id);
     card.style.left = p.x + "px"; card.style.top = p.y + "px";
@@ -1371,7 +1940,7 @@ function renderCanvas(root, options) {
       const colors = [STICKY_COLOR, ...PALETTE];
       const names = ["Жёлтый", "Индиго", "Зелёный", "Янтарный", "Сиреневый", "Розовый", "Синий"];
       colors.forEach((color,i) => choices.push([names[i], () => onEdit({ kind: "layout", noteId: note.id },
-        { ...pos.get(note), color }), color]));
+        { ...pos.get(entry), color }), color]));
       choices.push(...layerActions({ noteId:note.id }));
       choices.push(["Удалить заметку", () => onEdit({ kind: "dropSticky", noteId: note.id })]);
       return choices;
@@ -1383,10 +1952,29 @@ function renderCanvas(root, options) {
       if (change) onEdit(change);
       options.onFocusSticky(note.id, e.target.closest(".dbd-head") ? "title" : "body");
     };
-    enableDrag(card, card, note, {noteId:note.id});
+    enableDrag(card, card, entry, {noteId:note.id});
   }
   for (const t of doc.tables) renderCard(t);
   for (const note of doc.notes) renderSticky(note);
+  if (!preview) showHighlight();
+  if (!preview) {
+    const sidebar = element(workspace, "aside", "dbd-problem-sidebar");
+    sidebar.setAttribute("aria-label","Проблемы схемы");
+    const toggle = button(sidebar, "dbd-problem-toggle", `Проблемы (${problems.length})`, "Показать или свернуть список проблем", () => {
+      panel.hidden = !panel.hidden;
+      toggle.setAttribute("aria-expanded",String(!panel.hidden));
+      options.problemPanel.open = !panel.hidden;
+    });
+    const panel = element(sidebar, "div", "dbd-problem-list");
+    panel.hidden = !options.problemPanel.open;
+    toggle.setAttribute("aria-expanded",String(!panel.hidden));
+    if (!problems.length) element(panel, "p", "", "Проблем нет.");
+    else for (const issue of problems) {
+      const item = button(panel, "dbd-problem-item", issue.message, issue.message, () => openProblem(issue));
+      item.dataset.problem = issue.level;
+      item.setAttribute("aria-label",(issue.level === "error" ? "Ошибка. " : "Предупреждение. ") + issue.message);
+    }
+  }
   function arrangeCards() {
     for (const { list, limit } of scrollLists) {
       const last = list.children[limit - 1];
@@ -1417,6 +2005,16 @@ function renderCanvas(root, options) {
     }
   }
   if (scrollLists.length) drawWires();
+  if (domains.size) {
+    const legend = element(viewport, "aside", "dbd-domain-legend");
+    legend.setAttribute("aria-label","Цвета доменов");
+    for (const [name, color] of domains) {
+      const item = element(legend, "div", "dbd-domain-item");
+      setAccent(element(item, "span", "dbd-domain-swatch"),color);
+      element(item, "span", "", name);
+    }
+    legend.addEventListener("wheel", e => e.stopPropagation());
+  }
   function dispose() {
     ro.disconnect();
     for (const { list, key } of scrollLists) scroll?.set(key, list.scrollTop);
@@ -1434,7 +2032,7 @@ function renderCanvas(root, options) {
   });
   if (!cards.size) element(viewport, "div", "dbd-empty", preview ? "Открыть пустую схему ↗" : "Дважды щёлкните по холсту, чтобы создать таблицу");
   viewport.oncontextmenu = e => {
-    if (e.target.closest(".dbd-card,.dbd-hit")) return;
+    if (e.target.closest(".dbd-card,.dbd-hit,.dbd-domain-legend")) return;
     e.preventDefault(); e.stopPropagation();
     const p = local(e.clientX, e.clientY);
     const choices = preview ? [] : [["Добавить таблицу", () => addTable(p)], ["Добавить заметку", () => addSticky(p)]];
@@ -1448,15 +2046,15 @@ function renderCanvas(root, options) {
     onMenu(e, choices);
   };
   if (preview) {
-    viewport.onclick = onOpen;
+    viewport.onclick = e => { if (!e.target.closest(".dbd-domain-legend")) onOpen(); };
     ro.observe(viewport);
     return dispose;
   }
   viewport.ondblclick = e => {
-    if (!e.target.closest(".dbd-card,.dbd-hit")) addTable(local(e.clientX,e.clientY));
+    if (!e.target.closest(".dbd-card,.dbd-hit,.dbd-domain-legend")) addTable(local(e.clientX,e.clientY));
   };
   viewport.onpointerdown = e => {
-    if (![0,1].includes(e.button) || e.target.closest(".dbd-card,.dbd-hit")) return;
+    if (![0,1].includes(e.button) || e.target.closest(".dbd-card,.dbd-hit,.dbd-domain-legend")) return;
     host.focus();
     const x = e.clientX, y = e.clientY, cx = camera.x, cy = camera.y;
     gesture(e, ev => { camera.x = cx + ev.clientX - x; camera.y = cy + ev.clientY - y; transform(); }, () => {});
@@ -1475,6 +2073,15 @@ function renderCanvas(root, options) {
   zoomReadout = element(tools, "span", "", "");
   button(tools, "", "+", "Увеличить", () => step(1.25));
   button(tools, "", "Вписать", "Вписать схему в окно", fit);
+  const arrange = button(tools, "", "Упорядочить", "Упорядочить таблицы по связям", () => {
+    const change = finishStickyText?.();
+    if (change) onEdit(change);
+    const sizes = new Map([...cards].map(([key,card]) => [key,{ width:card.offsetWidth, height:card.offsetHeight }]));
+    const refs = relations.map(({ parent,child }) => ({ from:parent, to:child }));
+    options.onArrange(planArrangement(doc,layout,pos,sizes,refs));
+  });
+  arrange.disabled = !doc.tables.length;
+  arrange.onpointerdown = e => { if (finishStickyText && e.button === 0) e.preventDefault(); };
   button(tools, "dbd-dots-toggle", "Точки", "Показывать сетку и точки привязки", options.onToggleDots);
   transform();
   host.onkeydown = e => {
@@ -1482,8 +2089,8 @@ function renderCanvas(root, options) {
       e.preventDefault(); e.stopPropagation(); onUndo();
     }
   };
-  if (options.initial) fit();
-  if (!focus && (options.initial || !host.ownerDocument.activeElement || host.ownerDocument.activeElement === host.ownerDocument.body)) {
+  if (options.initial || focus?.fit) fit();
+  if (focus?.fit || (!focus && (options.initial || !host.ownerDocument.activeElement || host.ownerDocument.activeElement === host.ownerDocument.body))) {
     host.focus({ preventScroll: true });
   }
   return dispose;
@@ -1582,38 +2189,46 @@ statistics system_user table tablesample textsize then to top tran transaction t
 try_convert tsequal union unique unpivot update updatetext use user values varying view waitfor
 when where while with within writetext`.split(/\s+/));
 
+const quoteMssqlIdentifier = name => "[" + name.replace(/]/g, "]]") + "]";
+
 function sqlIdentifier(name, dialect) {
   const lower = name.toLowerCase();
   const simple = /^[\p{L}_][\p{L}\p{Nd}_]*$/u.test(name);
-  if (dialect === "mssql") return simple && !mssql.has(lower) ? name : "[" + name.replace(/]/g, "]]") + "]";
+  if (dialect === "mssql") return simple && !mssql.has(lower) ? name : quoteMssqlIdentifier(name);
   return simple && name === lower && !postgres.has(lower) ? name : '"' + name.replace(/"/g, '""') + '"';
 }
-module.exports = { sqlIdentifier };
+module.exports = { sqlIdentifier, quoteMssqlIdentifier };
 
 };
 dbdrawModules["./sql-export"] = (module, require) => {
 "use strict";
-const { uniqueColumns } = require("./schema");
-const { sqlIdentifier } = require("./sql-identifiers");
+const { endpointColumns, endpointText } = require("./wires");
+const { primaryColumns, keyColumns } = require("./indexes");
+const { sqlIdentifier, quoteMssqlIdentifier } = require("./sql-identifiers");
 const { typeSQL } = require("./sql-types");
 function sqlExport(doc, dialect) {
+  const errors = doc.diagnostics.filter(issue => issue.level === "error");
+  if (errors.length) throw Error("Экспорт SQL заблокирован. Исправьте ошибки схемы.\n" +
+    errors.map(issue => issue.message).join("\n"));
   const ms = dialect === "mssql";
   const ident = name => sqlIdentifier(name, dialect);
   const str = value => (ms ? "N" : "") + "'" + value.replace(/'/g,"''") + "'";
   function parts(name) {
     const p = name.split(".");
-    if (p.length > 2 || p.some(n => !n)) throw Error("Проверьте имя таблицы " + name + ".");
+    if (p.length > 3 || p.some(n => !n)) throw Error("Проверьте имя таблицы " + name + ".");
     return ms && p.length === 1 ? ["dbo", name] : p;
   }
-  const tableSQL = name => parts(name).map(ident).join(".");
+  const tableSQL = name => parts(name).map(ms && name.includes(".") ? quoteMssqlIdentifier : ident).join(".");
   const blocks = [], comments = [];
   function description(table, col, value) {
     if (!value) return;
     const target = tableSQL(table);
     if (ms) {
-      const [schema,name] = parts(table);
+      const qualified = parts(table);
+      const [schema,name] = qualified.slice(-2);
+      const proc = (qualified.length === 3 ? quoteMssqlIdentifier(qualified[0]) + "." : "") + "sys.sp_addextendedproperty";
       if (value.length * 2 > 7500) throw Error("Описание превышает лимит MS_Description у " + table + ".");
-      comments.push("EXEC sys.sp_addextendedproperty @name = N'MS_Description', @value = " + str(value) +
+      comments.push("EXEC " + proc + " @name = N'MS_Description', @value = " + str(value) +
         ", @level0type = N'SCHEMA', @level0name = " + str(schema) +
         ", @level1type = N'TABLE', @level1name = " + str(name) +
         (col ? ", @level2type = N'COLUMN', @level2name = " + str(col) : "") + ";");
@@ -1621,19 +2236,29 @@ function sqlExport(doc, dialect) {
   }
   if (!doc.tables.length) throw Error("Для экспорта добавьте таблицу.");
   const names = new Set();
-  const keysByTable = uniqueColumns(doc);
+  const keysByTable = new Map(doc.tables.map(t => [t.name,keyColumns(t)]));
+  const oneKeys = new Map(doc.tables.map(t => [t.name,[]]));
+  const sameKey = (a,b) => a.length === b.length && a.every(column => b.includes(column));
+  for (const { from, op } of doc.validRefs) {
+    if (op !== "-") continue;
+    const cols = endpointColumns(from);
+    const keys = keysByTable.get(from.table);
+    if (keys.some(key => sameKey(key,cols))) continue;
+    keys.push(cols);
+    oneKeys.get(from.table).push(cols);
+  }
   for (const table of doc.tables) {
     const target = tableSQL(table.name);
     if (names.has(target)) throw Error("Повторное имя в SQL: " + target);
     names.add(target);
     if (!table.columns.length) throw Error("Добавьте колонку в таблицу " + table.name + ".");
-    const defs = [], primary = [];
+    const defs = [], primary = primaryColumns(table);
     description(table.name, null, table.note?.text);
     for (const col of table.columns) {
       const keys = new Set(col.attrs.map(a => a.key));
-      const one = doc.refs.some(r => r.op === "-" && r.from.table === table.name && r.from.column === col.name);
-      if (keys.has("pk")) primary.push(ident(col.name));
-      if (keys.has("null") && (keys.has("pk") || keys.has("not null"))) throw Error("Противоречивый NULL у " + table.name + "." + col.name);
+      const isPrimary = primary.includes(col.name);
+      const one = oneKeys.get(table.name).some(key => key.length === 1 && key[0] === col.name);
+      if (keys.has("null") && (isPrimary || keys.has("not null"))) throw Error("Противоречивый NULL у " + table.name + "." + col.name);
       let type;
       try { type = typeSQL(col.type, dialect); }
       catch (err) { throw Error(table.name + "." + col.name + " — " + err.message); }
@@ -1645,7 +2270,7 @@ function sqlExport(doc, dialect) {
       }
       if (increment) type += ms ? " IDENTITY(1,1)" : " GENERATED BY DEFAULT AS IDENTITY";
       let def = "  " + ident(col.name) + " " + type;
-      if (keys.has("not null") || keys.has("pk") || increment) def += " NOT NULL";
+      if (keys.has("not null") || isPrimary || increment) def += " NOT NULL";
       else if (ms || keys.has("null")) def += " NULL";
       if (col.default !== undefined) {
         if (increment || serial) throw Error("У автоматически заполняемой колонки " + col.name + " задан DEFAULT.");
@@ -1655,22 +2280,26 @@ function sqlExport(doc, dialect) {
         const booleanDefault = type === "boolean" && /^[01]$/.test(value);
         def += " DEFAULT " + (booleanDefault ? (value === "1" ? "TRUE" : "FALSE") : value);
       }
-      if (keys.has("unique") || (one && !keysByTable.get(table.name).has(col.name))) def += " UNIQUE";
+      if (keys.has("unique") || one) def += " UNIQUE";
       defs.push(def);
       description(table.name, col.name, col.note?.text);
     }
-    if (primary.length) defs.push("  PRIMARY KEY (" + primary.join(", ") + ")");
+    if (primary.length) defs.push("  PRIMARY KEY (" + primary.map(ident).join(", ") + ")");
+    for (const columns of oneKeys.get(table.name)) {
+      if (columns.length > 1) defs.push("  UNIQUE (" + columns.map(ident).join(", ") + ")");
+    }
     blocks.push("CREATE TABLE " + target + " (\n" + defs.join(",\n") + "\n);");
   }
   // A foreign key can reference a unique index created here.
   const relationNames = new Set();
   function relationName(table, name) {
     const path = parts(table);
-    return JSON.stringify([path.length === 1 ? "public" : path[0], name]);
+    return JSON.stringify([path.length === 1 ? "public" : path.slice(0,-1).join("."), name]);
   }
   for (const table of doc.tables) relationNames.add(relationName(table.name, parts(table.name).at(-1)));
   for (const table of doc.tables) {
     for (const index of table.indexes) {
+      if (index.primary) continue;
       if (!ms) {
         const key = relationName(table.name, index.name);
         if (relationNames.has(key)) throw Error("Имя таблицы или индекса уже занято в схеме PostgreSQL: " + index.name);
@@ -1680,14 +2309,18 @@ function sqlExport(doc, dialect) {
         tableSQL(table.name) + " (" + index.columns.map(ident).join(", ") + ");");
     }
   }
-  for (const ref of doc.refs) {
-    const {from,to} = ref;
-    if (!keysByTable.get(to.table).has(to.column) &&
-        !doc.refs.some(r => r.op === "-" && r.from.table === to.table && r.from.column === to.column)) {
-      throw Error("Для внешнего ключа нужен PK или UNIQUE у " + to.table + "." + to.column + ".");
+  for (const { from,to } of doc.validRefs) {
+    let fromColumns = endpointColumns(from), toColumns = endpointColumns(to);
+    const keys = keysByTable.get(to.table);
+    const target = keys.find(key => key.length === toColumns.length && key.every((col,i) => col === toColumns[i])) ??
+      keys.find(key => sameKey(key,toColumns));
+    if (!target) throw Error("Для внешнего ключа нужен PK или UNIQUE у " + endpointText(to) + ".");
+    if (ms && target !== toColumns) {
+      fromColumns = target.map(column => fromColumns[toColumns.indexOf(column)]);
+      toColumns = target;
     }
-    blocks.push("ALTER TABLE " + tableSQL(from.table) + " ADD FOREIGN KEY (" + ident(from.column) +
-      ") REFERENCES " + tableSQL(to.table) + " (" + ident(to.column) + ");");
+    blocks.push("ALTER TABLE " + tableSQL(from.table) + " ADD FOREIGN KEY (" + fromColumns.map(ident).join(", ") +
+      ") REFERENCES " + tableSQL(to.table) + " (" + toColumns.map(ident).join(", ") + ");");
   }
   return blocks.concat(comments).join("\n\n") + "\n";
 }
@@ -1696,7 +2329,10 @@ module.exports = { sqlExport };
 };
 dbdrawModules["./sql-import"] = (module, require) => {
 "use strict";
+const { writeTableName } = require("./names");
+const { endpointText, endpointLabel, endpointColumns } = require("./wires");
 const { writeName, validType, parseNote } = require("./schema");
+const refKey = ({ from,to }) => JSON.stringify([from.table,endpointColumns(from),to.table,endpointColumns(to)]);
 const { indexInsertion, validateIndex } = require("./indexes");
 const { typeSQL } = require("./sql-types");
 
@@ -1759,7 +2395,7 @@ function importSQL(doc, sql, dialect) {
     return parts;
   }
   function tableName(parts = path()) {
-    if (!parts.length || parts.length > 2 || parts.some(p => !p || p.includes("."))) fail("Укажите таблицу как имя или схема.имя.");
+    if (!parts.length || parts.length > 3 || parts.some(p => !p || p.includes("."))) fail("Укажите таблицу как имя, схема.имя или база.схема.имя.");
     return parts.join(".");
   }
   function literal() {
@@ -1804,8 +2440,10 @@ function importSQL(doc, sql, dialect) {
   function foreign(table, columns, line) {
     need("REFERENCES");
     const target = tableName(), fields = columnList();
-    if (columns.length !== 1 || fields.length !== 1) fail("Составные внешние ключи пока не поддерживаются.",line);
-    constraints.push({kind:"ref",table, columns,target,field:fields[0],line});
+    if (columns.length !== fields.length || new Set(columns).size !== columns.length || new Set(fields).size !== fields.length) {
+      fail("У внешнего ключа должно быть одинаковое число неповторяющихся колонок по обеим сторонам.",line);
+    }
+    constraints.push({kind:"ref",table,columns,target,fields,line});
   }
   function constraint(table) {
     const line = at().line;
@@ -1918,7 +2556,9 @@ function importSQL(doc, sql, dialect) {
     comments.push({table,field,value:eat("NULL") ? "" : literal(),line});
   }
   function descriptionMS(line) {
-    const proc = path().join(".").toLowerCase();
+    const parts = path();
+    const database = parts.length === 3 ? parts.shift() : undefined;
+    const proc = parts.join(".").toLowerCase();
     if (!["sp_addextendedproperty","sys.sp_addextendedproperty"].includes(proc)) fail("Поддерживается только sp_addextendedproperty.",line);
     const keys = ["name","value","level0type","level0name","level1type","level1name","level2type","level2name"];
     const args = new Map();
@@ -1933,7 +2573,7 @@ function importSQL(doc, sql, dialect) {
         args.get("level0type")?.toUpperCase() !== "SCHEMA" || args.get("level1type")?.toUpperCase() !== "TABLE" ||
         !args.has("level0name") || !args.has("level1name") || args.has("level2type") !== args.has("level2name") ||
         (args.has("level2type") && args.get("level2type").toUpperCase() !== "COLUMN")) fail("Ожидалось MS_Description таблицы или колонки.",line);
-    let table = tableName([args.get("level0name"),args.get("level1name")]);
+    const table = tableName([...(database ? [database] : []),args.get("level0name"),args.get("level1name")]);
     comments.push({table,field:args.get("level2name"),value:args.get("value"),line});
   }
   while (at().kind !== "end") {
@@ -1953,12 +2593,25 @@ function importSQL(doc, sql, dialect) {
       need("ON");
     } else fail("Неподдерживаемая команда или параметр «" + at().raw + "».");
   }
-  if (!tables.size && !indexes.length) fail("Добавьте CREATE TABLE или CREATE INDEX для импорта.");
+  if (!tables.size && !indexes.length && !constraints.some(c => c.kind === "ref")) fail("Добавьте CREATE TABLE, CREATE INDEX или внешний ключ для импорта.");
   const refs = [];
+  const referenceKeys = new Set(doc.refs.map(refKey));
+  const addedKeys = [];
+  const reservedNames = new Set([...doc.tables.flatMap(t => [t.name.split(".").at(-1), ...t.indexes.map(index => index.name)]),
+    ...tables.keys()].map(name => name.split(".").at(-1)).concat(indexes.map(item => item.index.name)));
+  let nextUnique = 1;
+  function uniqueName() {
+    let name;
+    do { name = "dbdraw_unique_" + nextUnique++; } while (reservedNames.has(name));
+    reservedNames.add(name);
+    return name;
+  }
+  const existingTables = new Map(doc.tables.map(table => [table.name, new Set(table.columns.map(col => col.name))]));
   for (const c of constraints) {
     const t = tables.get(c.table);
-    if (!t) fail("Нет импортируемой таблицы " + c.table + ".",c.line);
-    for (const id of c.columns) if (!t.columns.has(id)) fail("Нет колонки " + c.table + "." + id,c.line);
+    const source = t?.columns ?? existingTables.get(c.table);
+    if (!source || (!t && c.kind !== "ref")) fail("Нет импортируемой таблицы " + c.table + ".",c.line);
+    for (const id of c.columns) if (!source.has(id)) fail("Нет колонки " + c.table + "." + id,c.line);
     if (c.kind === "default") {
       const col = t.columns.get(c.columns[0]);
       if (col.default !== undefined) fail("Повторный DEFAULT.",c.line);
@@ -1966,15 +2619,27 @@ function importSQL(doc, sql, dialect) {
       continue;
     }
     if (c.kind === "ref") {
-      refs.push("Ref: " + writeName(c.table) + "." + writeName(c.columns[0]) + " > " + writeName(c.target) + "." + writeName(c.field));
+      const target = tables.get(c.target)?.columns ?? existingTables.get(c.target);
+      for (const field of c.fields) if (!target?.has(field)) fail("Нет колонки " + c.target + "." + field + ".",c.line);
+      const from = { table:c.table, columns:c.columns }, to = { table:c.target, columns:c.fields };
+      const key = refKey({from,to});
+      if (referenceKeys.has(key)) fail("Такая ссылка уже есть. " + endpointLabel(from) + " → " + endpointLabel(to),c.line);
+      referenceKeys.add(key);
+      refs.push("Ref: " + endpointText(from) + " > " + endpointText(to));
       continue;
     }
-    if (c.kind === "unique" && c.columns.length !== 1) fail("Составной UNIQUE пока не поддерживается.",c.line);
+    if (c.kind === "unique" && c.columns.length > 1) {
+      addedKeys.push({table:c.table,index:{name:uniqueName(),columns:c.columns,unique:true},line:c.line});
+      continue;
+    }
     if (c.kind === "pk") {
       if (t.primary) fail("У таблицы уже есть первичный ключ.",c.line);
       const ordered = [...t.columns.keys()].filter(n => c.columns.includes(n));
-      if (JSON.stringify(ordered) !== JSON.stringify(c.columns)) fail("Порядок составного PK должен совпадать с порядком колонок.",c.line);
       t.primary = true;
+      if (JSON.stringify(ordered) !== JSON.stringify(c.columns)) {
+        addedKeys.push({table:c.table,index:{name:"",columns:c.columns,primary:true},line:c.line});
+        continue;
+      }
     }
     for (const id of c.columns) t.columns.get(id).attrs.add(c.kind);
   }
@@ -1987,7 +2652,7 @@ function importSQL(doc, sql, dialect) {
   }
   const note = text => "note: '" + text.replace(/['\\]/g,"\\$&") + "'";
   const blocks = [...tables.values()].map(t => {
-    const lines = ["Table " + writeName(t.name) + " {"];
+    const lines = ["Table " + writeTableName(t.name) + " {"];
     for (const col of t.columns.values()) {
       const attrs = [...col.attrs];
       if (col.default !== undefined) attrs.push("default: " + col.default);
@@ -2004,7 +2669,7 @@ function importSQL(doc, sql, dialect) {
   const parsed = parseNote(result);
   const byName = new Map(parsed.tables.map(t => [t.name,t]));
   const additions = new Map();
-  for (const item of indexes) {
+  for (const item of [...indexes,...addedKeys]) {
     let table = byName.get(item.table);
     if (!table && ms && item.table.startsWith("dbo.")) table = byName.get(item.table.slice(4));
     if (!table) fail("Нет таблицы " + item.table + ".",item.line);
@@ -2019,14 +2684,40 @@ function importSQL(doc, sql, dialect) {
   if (changes.length) parseNote(result);
   return result;
 }
-module.exports = { importSQL };
+function previewImport(doc, sql, dialect) {
+  const text = importSQL(doc,sql,dialect);
+  const next = parseNote(text);
+  const existing = new Map(doc.tables.map(table => [table.name,table]));
+  const tables = [], indexes = [];
+  for (const table of next.tables) {
+    if (!existing.has(table.name)) tables.push({ name:table.name, columns:table.columns.map(col => col.name) });
+    const old = new Set(existing.get(table.name)?.indexes.map(index => index.name));
+    for (const index of table.indexes) if (!old.has(index.name) && !index.primary) {
+      indexes.push({ table:table.name, name:index.name, columns:index.columns });
+    }
+  }
+  const oldRefs = new Map();
+  for (const ref of doc.validRefs) {
+    const key = refKey(ref);
+    oldRefs.set(key,(oldRefs.get(key) ?? 0)+1);
+  }
+  const references = [];
+  for (const ref of next.validRefs) {
+    const key = refKey(ref), count = oldRefs.get(key) ?? 0;
+    if (count) oldRefs.set(key,count-1);
+    else references.push(endpointLabel(ref.from) + " → " + endpointLabel(ref.to));
+  }
+  return { text,tables,indexes,references };
+}
+
+module.exports = { importSQL, previewImport };
 
 };
 dbdrawModules["./sql-dialog"] = (module, require) => {
 "use strict";
 const { Modal, Notice } = require("obsidian");
 const { element } = require("./canvas");
-const { importSQL } = require("./sql-import");
+const { previewImport } = require("./sql-import");
 const { saveFile } = require("./save-file");
 const { sqlExport } = require("./sql-export");
 
@@ -2047,20 +2738,48 @@ class SqlDialog extends Modal {
     input.rows = 12; input.spellcheck = false; input.readOnly = !importing;
     const message = element(form, "div", "dbd-message");
     message.setAttribute("role","alert");
-    const submit = element(form, "button", "mod-cta", importing ? "Импортировать" : "Сохранить SQL как…");
+    const preview = importing ? element(form, "div", "dbd-import-preview") : null;
+    const submit = element(form, "button", "mod-cta", importing ? "Предпросмотр импорта" : "Сохранить SQL как…");
     submit.type = "submit";
+    let pending;
+    let fileRead = 0;
+    function clearPreview() {
+      pending = null;
+      preview.replaceChildren();
+      preview.hidden = true;
+      submit.textContent = "Предпросмотр импорта";
+      message.textContent = "";
+    }
+    function showPreview(data) {
+      const columns = data.tables.reduce((sum,table) => sum+table.columns.length,0);
+      element(preview,"strong","",`Таблиц: ${data.tables.length} · Колонок: ${columns} · Индексов: ${data.indexes.length} · Связей: ${data.references.length}`);
+      const list = element(preview,"ul","");
+      for (const {name,columns} of data.tables) element(list,"li","",name + " (" + columns.join(", ") + ")");
+      for (const {table,name,columns} of data.indexes) element(list,"li","",table + " — " + name + " (" + columns.join(", ") + ")");
+      for (const ref of data.references) element(list,"li","",ref);
+      preview.hidden = false;
+      submit.textContent = "Применить импорт";
+    }
     if (importing) {
+      clearPreview();
+      input.oninput = () => { fileRead++; clearPreview(); };
+      dialect.onchange = clearPreview;
       const file = element(element(form, "label", "", "Открыть SQL-файл"), "input");
       file.type = "file"; file.accept = ".sql,text/plain";
       file.onchange = async () => {
         const chosen = file.files[0];
         if (!chosen) return;
+        const request = ++fileRead;
+        clearPreview();
         try {
           const bytes = new Uint8Array(await chosen.arrayBuffer());
+          if (request !== fileRead) return;
           const encoding = bytes[0] === 255 && bytes[1] === 254 ? "utf-16le" : bytes[0] === 254 && bytes[1] === 255 ? "utf-16be" : "utf-8";
           input.value = new TextDecoder(encoding,{fatal:true}).decode(bytes);
-          message.textContent = "";
-        } catch { message.textContent = "Сохраните файл как UTF-8 или UTF-16 с меткой BOM."; }
+          clearPreview();
+        } catch {
+          if (request === fileRead) message.textContent = "Сохраните файл как UTF-8 или UTF-16 с меткой BOM.";
+        }
       };
     } else {
       dialect.onchange = () => {
@@ -2078,8 +2797,17 @@ class SqlDialog extends Modal {
       if (submit.disabled) return;
       submit.disabled = true;
       try {
-        if (importing) await this.apply(importSQL(this.diagram,input.value,dialect.value));
-        else {
+        if (importing) {
+          if (pending?.sql !== input.value || pending?.dialect !== dialect.value) {
+            clearPreview();
+            const data = previewImport(this.diagram,input.value,dialect.value);
+            pending = { sql:input.value,dialect:dialect.value,text:data.text };
+            showPreview(data);
+            submit.disabled = false;
+            return;
+          }
+          await this.apply(pending.text);
+        } else {
           const suggested = this.file.path.replace(/\.md$/i,"") + "." + dialect.value + ".sql";
           const path = await saveFile(this.app,this.contentEl.ownerDocument.defaultView,suggested,"sql",input.value);
           if (!path) { submit.disabled = false; return; }
@@ -2116,9 +2844,11 @@ module.exports = { saveFile };
 dbdrawModules["./snapshot"] = (module, require) => {
 "use strict";
 
-const { WIDTH, HEAD, ROW, accentColor, cardOrder, positions } = require("./layout");
-const { formatIndex } = require("./indexes");
-const { relationViews, wireGeometry } = require("./wires");
+const { WIDTH, HEAD, ROW, accentColor, cardOrder, positions, domainPalette } = require("./layout");
+const { domainOf } = require("./names");
+const { uniqueColumns } = require("./schema");
+const { formatIndex, primaryColumns } = require("./indexes");
+const { endpointColumns, relationViews, wireGeometry } = require("./wires");
 
 const PADDING = 40;
 const FALLBACK_FONT = "system-ui, sans-serif";
@@ -2152,8 +2882,9 @@ function buildSnapshot(doc, layout, style, view = {}) {
     background, card, border, text, muted, dark, font = FALLBACK_FONT, mono = FALLBACK_MONO,
     measure = (value, size) => [...value].length * size * 0.7
   } = style;
-  const relations = relationViews(doc, layout);
-  const foreign = new Set(relations.map(({ child }) => JSON.stringify([child.table, child.column])));
+  const relations = relationViews(doc, layout, uniqueColumns(doc));
+  const domains = domainPalette(doc,layout);
+  const foreign = new Set(relations.flatMap(({ child }) => endpointColumns(child).map(column => JSON.stringify([child.table,column]))));
   const label = (value,x,y,size,extra = "") =>
     `<text x="${x}" y="${y}" font-size="${size}"${extra}>${escapeXML(value)}</text>`;
   const subdued = ` fill="${escapeXML(muted)}"`;
@@ -2169,12 +2900,13 @@ function buildSnapshot(doc, layout, style, view = {}) {
     const indexes = table.indexes.slice(firstIndex, firstIndex + layout.limits.indexes);
     const hiddenColumns = table.columns.length > columns.length;
     const hiddenIndexes = table.indexes.length > indexes.length;
+    const pk = primaryColumns(table);
     const fields = columns.map(col => {
       const keys = new Set(col.attrs.map(a => a.key));
-      const flags = [keys.has("pk") && "PK", foreign.has(JSON.stringify([table.name,col.name])) && "FK",
+      const flags = [pk.includes(col.name) && "PK", (keys.has("fk") || foreign.has(JSON.stringify([table.name,col.name]))) && "FK",
         keys.has("unique") && "UQ"].filter(Boolean).join(" ");
       const required = keys.has("not null") || keys.has("increment") || /^(small|big)?serial$/i.test(col.type) ||
-        (keys.has("pk") && !keys.has("null"));
+        (pk.includes(col.name) && !keys.has("null"));
       return { col, flags, required };
     });
     let nameWidth = 80, typeWidth = 60;
@@ -2185,7 +2917,7 @@ function buildSnapshot(doc, layout, style, view = {}) {
       typeWidth = Math.max(typeWidth, measure(col.type,11,false,true));
       if (col.note) width = Math.max(width, 24 + measure(col.note.text,10));
     }
-    const indexLabels = indexes.map(i => (i.unique ? "UX  " : "") + formatIndex(i));
+    const indexLabels = indexes.map(i => (i.primary ? "PK  " : i.unique ? "UX  " : "") + formatIndex(i));
     for (const value of indexLabels) width = Math.max(width, 24 + measure(value,11,false,true));
     width = Math.ceil(Math.max(width, nameWidth + typeWidth + 112));
     const header = HEAD + (table.note ? 10 : 0);
@@ -2257,7 +2989,11 @@ function buildSnapshot(doc, layout, style, view = {}) {
   const paths = [];
   for (const { ref, child, one, settings } of relations) {
     const from = cards.get("table:" + ref.from.table), to = cards.get("table:" + ref.to.table);
-    const { path, tip } = wireGeometry(from,to,from.y+from.endpoint(ref.from.column),to.y+to.endpoint(ref.to.column),
+    const anchor = (card,end) => {
+      const columns = endpointColumns(end);
+      return card.y + columns.reduce((sum,column) => sum+card.endpoint(column),0)/columns.length;
+    };
+    const { path, tip } = wireGeometry(from,to,anchor(from,ref.from),anchor(to,ref.to),
       settings?.via,one ? null : child === ref.from);
     for (const d of tip ? [path,tip] : [path]) {
       // A Bézier segment lies within the bounds of its control points.
@@ -2271,12 +3007,14 @@ function buildSnapshot(doc, layout, style, view = {}) {
   const objects = cardOrder(doc,layout.stack).map(id => {
     const item = cards.get(id);
     const { width:w, height:h, color } = item;
+    const domainColor = !item.sticky && domains.get(domainOf(item.key));
+    const headerColor = domainColor ? accentColor(domainColor,dark) : color;
     return [
       `<g data-kind="${item.sticky ? "note" : "table"}" transform="translate(${item.x} ${item.y})">`,
       rect(0,0,w,h,card,` rx="9" stroke="${escapeXML(border)}"`),
       item.sticky ? rect(0,0,w,h,color,' rx="9" fill-opacity=".16"') : "",
-      item.header ? rect(0,0,w,item.header,color,' rx="9" fill-opacity=".18"') : "",
-      item.header ? rect(5,0,w-10,3,color,' rx="1.5"') : "",
+      item.header ? rect(0,0,w,item.header,headerColor,' rx="9" fill-opacity=".18"') : "",
+      item.header ? rect(5,0,w-10,3,headerColor,' rx="1.5"') : "",
       ...item.body, "</g>"
     ].join("\n");
   });
@@ -2354,11 +3092,11 @@ dbdrawModules["./plugin"] = (module, require) => {
 
 const { Plugin, ItemView, Modal, Notice, Menu, MarkdownRenderChild, MarkdownView, TFile, TFolder, normalizePath, addIcon, removeIcon } = require("obsidian");
 const { parseNote } = require("./schema");
-const { decodeLayout, readLimits } = require("./layout");
+const { decodeLayout, readLimits, domainsEnabled } = require("./layout");
 const { renderCanvas, element, button } = require("./canvas");
 const { layoutPath, readPair, derive, same, writePair } = require("./storage");
-const { formatIndex, parseIndexInput, validateIndex } = require("./indexes");
-const { writeName } = require("./names");
+const { formatIndex, parseIndexInput, validateIndex, primaryColumns } = require("./indexes");
+const { writeName, domainOf, assignDomain, parseColumns } = require("./names");
 const { SqlDialog } = require("./sql-dialog");
 const { snapshotData } = require("./snapshot-desktop");
 const { saveFile } = require("./save-file");
@@ -2459,9 +3197,9 @@ class IndexDialog extends Modal {
 }
 
 class CanvasPropertiesDialog extends Modal {
-  constructor(app, limits, save) {
+  constructor(app, limits, domainColoring, save) {
     super(app);
-    this.limits = limits; this.save = save;
+    Object.assign(this, { limits, domainColoring, save });
   }
   onOpen() {
     this.setTitle("Свойства холста");
@@ -2474,17 +3212,133 @@ class CanvasPropertiesDialog extends Modal {
     };
     const columns = count("Максимум видимых колонок", this.limits.columns);
     const indexes = count("Максимум видимых индексов", this.limits.indexes);
+    const label = element(form, "label", "dbd-checkbox");
+    const domain = element(label, "input");
+    domain.type = "checkbox"; domain.checked = this.domainColoring;
+    element(label, "span", "", "Раскрашивать по домену");
     const message = element(form, "div", "dbd-message");
     message.setAttribute("role", "alert");
     element(form, "button", "mod-cta", "Сохранить").type = "submit";
     form.onsubmit = e => {
       e.preventDefault();
       try {
-        this.save(readLimits({ columns:Number(columns.value), indexes:Number(indexes.value) }));
+        const limits = readLimits({ columns:Number(columns.value), indexes:Number(indexes.value) });
+        const domainColoring = domain.checked === this.domainColoring ? undefined : domain.checked;
+        this.save({ kind:"layout", limits, domainColoring });
         this.close();
       } catch (error) { message.textContent = error.message; }
     };
     columns.focus();
+  }
+}
+
+class DomainDialog extends Modal {
+  constructor(app, model, table, save) {
+    super(app);
+    Object.assign(this, { model, table, save });
+  }
+  onOpen() {
+    this.setTitle("Назначить домен · " + this.table);
+    const form = element(this.contentEl, "form", "dbd-form");
+    const input = element(element(form, "label", "", "Имя домена"), "input");
+    const domain = domainOf(this.table);
+    input.value = domain ? writeName(domain) : "";
+    element(form, "small", "", "Оставьте поле пустым, чтобы убрать текущий префикс.");
+    const message = element(form, "div", "dbd-message");
+    message.setAttribute("role","alert");
+    element(form, "button", "mod-cta", "Сохранить").type = "submit";
+    form.onsubmit = event => {
+      event.preventDefault();
+      try {
+        const name = assignDomain(this.table,input.value);
+        if (name !== this.table) {
+          if (this.model.tables.some(table => table.name === name)) throw Error("Имя таблицы уже занято.");
+          this.save(name);
+        }
+        this.close();
+      } catch (error) { message.textContent = error.message; }
+    };
+    input.focus();
+    input.select();
+  }
+}
+
+class KeyDialog extends Modal {
+  constructor(app, model, name, save, foreign) {
+    super(app);
+    Object.assign(this,{ model,name,save,foreign });
+  }
+  onOpen() {
+    const table = this.model.tables.find(t => t.name === this.name);
+    this.setTitle((this.foreign ? "Составная связь" : "Первичный ключ") + " · " + table.name);
+    const form = element(this.contentEl,"form","dbd-form");
+    const fields = (label,owner) => {
+      const input = element(element(form,"label","",label),"input");
+      input.placeholder = "column_1, column_2";
+      const hint = element(form,"small","");
+      const describe = table => { hint.textContent = table.columns.map(col => writeName(col.name)).join(", "); };
+      describe(owner);
+      return { input,describe };
+    };
+    const left = fields(this.foreign ? "Колонки внешнего ключа" : "Колонки первичного ключа по порядку",table);
+    let target, right;
+    if (this.foreign) {
+      target = element(element(form,"label","","Родительская таблица"),"select");
+      for (const table of this.model.tables) element(target,"option","",table.name).value = table.name;
+      target.value = this.model.tables.find(t => t !== table)?.name ?? table.name;
+      const owner = () => this.model.tables.find(t => t.name === target.value);
+      right = fields("Колонки родительского ключа в соответствующем порядке",owner());
+      target.onchange = () => right.describe(owner());
+    } else {
+      left.input.value = primaryColumns(table).map(column => writeName(column)).join(", ");
+      element(form,"small","","Оставьте поле пустым, чтобы удалить первичный ключ.");
+    }
+    const message = element(form,"div","dbd-message");
+    message.setAttribute("role","alert");
+    element(form,"button","mod-cta","Сохранить").type = "submit";
+    const checked = (owner,value) => {
+      const list = parseColumns(value);
+      if (new Set(list).size !== list.length) throw Error("Колонки ключа не должны повторяться.");
+      for (const name of list) if (!owner.columns.some(col => col.name === name)) {
+        throw Error("Нет колонки " + owner.name + "." + name + ".");
+      }
+      return list;
+    };
+    form.onsubmit = event => {
+      event.preventDefault();
+      try {
+        const columns = left.input.value.trim() ? checked(table,left.input.value) : [];
+        if (!this.foreign) this.save({ kind:"setPrimary", table:table.name, columns });
+        else {
+          const owner = this.model.tables.find(t => t.name === target.value);
+          const targetColumns = checked(owner,right.input.value);
+          if (columns.length < 2 || columns.length !== targetColumns.length) {
+            throw Error("Выберите не менее двух колонок с каждой стороны. Их количество должно совпадать.");
+          }
+          this.save({ kind:"link", table:table.name, column:columns[0], columns, exactDirection:true,
+            targetTable:owner.name, targetColumn:targetColumns[0], targetColumns });
+        }
+        this.close();
+      } catch (error) { message.textContent = error.message; }
+    };
+    left.input.focus();
+  }
+}
+
+class ArrangeDialog extends Modal {
+  constructor(app, count, apply) {
+    super(app);
+    this.count = count;
+    this.apply = apply;
+  }
+  onOpen() {
+    this.setTitle("Упорядочить схему?");
+    element(this.contentEl, "p", "", `Новые позиции получат карточки (${this.count}). Действие можно отменить.`);
+    const actions = element(this.contentEl, "div", "modal-button-container");
+    element(actions, "button", "mod-cta", "Упорядочить").onclick = () => { this.close(); this.apply(); };
+    const cancel = element(actions, "button", "", "Отмена");
+    cancel.onclick = () => this.close();
+    cancel.focus();
   }
 }
 
@@ -2493,6 +3347,8 @@ class Surface {
     this.plugin = plugin; this.el = el; this.preview = preview;
     this.history = []; this.revision = 0; this.camera = { x: 0, y: 0, z: 1 };
     this.scroll = new Map();
+    this.problemPanel = { open:false };
+    this.filter = {};
   }
   attach(path) {
     if (path !== this.path) {
@@ -2500,6 +3356,8 @@ class Surface {
       this.snapshotView = null;
       this.camera = { x: 0, y: 0, z: 1 };
       this.scroll = new Map();
+      this.problemPanel = { open:false };
+      this.filter = {};
     }
     this.path = path;
     this.plugin.surfaces.add(this);
@@ -2524,12 +3382,15 @@ class Surface {
       if (this.history.length && !same(this.history.at(-1).after, snap)) this.history = [];
       const initial = !this.snapshot;
       this.snapshot = snap;
-      const doc = parseNote(snap.text);
+      const doc = this.doc?.text === snap.text ? this.doc : parseNote(snap.text);
+      this.doc = doc;
       const layout = decodeLayout(snap.raw);
       this.dispose?.();
       // A blur and the following click can both belong to this render before the first write finishes.
       let editBase = snap;
       this.dispose = renderCanvas(this.el, { doc, layout, camera: this.camera, scroll: this.scroll, title: file.basename, initial, focus,
+        problemPanel: this.problemPanel,
+        filter: this.filter,
         setSnapshotView: read => { this.snapshotView = read; },
         onSnapshot: format => this.exportSnapshot(format),
         canUndo: !!this.history.length, onUndo: () => this.undo(),
@@ -2538,12 +3399,34 @@ class Surface {
         onEdit: this.preview ? null : (op, p, f, stickyText) => {
           editBase = this.edit(op, p, f, editBase, stickyText);
         },
+        onArrange: plan => {
+          const path = file.path, before = editBase;
+          const apply = () => this.plugin.enqueue(async () => {
+            if (this.path !== path || !this.plugin.surfaces.has(this)) throw Error("Откройте исходную схему.");
+            const after = derive(before, { kind:"layout", arrangement:plan }, undefined, doc);
+            await this.saveEdit(before,after,{ fit:true });
+            if (plan.cut.length) {
+              const edges = plan.cut.map(({ from,to }) => from + " → " + to).join(", ");
+              new Notice("Для расчёта слоёв пропущены связи в циклах. " + edges);
+            }
+          },this);
+          if (plan.confirm) new ArrangeDialog(this.plugin.app,plan.tables.length+plan.notes.length,apply).open();
+          else apply();
+        },
         onProperties: save => {
           const path = file.path;
-          new CanvasPropertiesDialog(this.plugin.app, layout.limits, limits => {
-            if (this.path === path && this.plugin.surfaces.has(this)) save({ kind:"layout", limits });
+          new CanvasPropertiesDialog(this.plugin.app, layout.limits, domainsEnabled(doc,layout), op => {
+            if (this.path === path && this.plugin.surfaces.has(this)) save(op);
           }).open();
         },
+        onDomain: (table, save) => {
+          const path = file.path;
+          new DomainDialog(this.plugin.app, doc, table, name => {
+            if (this.path === path && this.plugin.surfaces.has(this)) save(name);
+          }).open();
+        },
+        onComposite: (table,save) => this.keyDialog(file.path,doc,table,save,true),
+        onPrimary: (table,save) => this.keyDialog(file.path,doc,table,save,false),
         onFocusSticky: (noteId, field) => {
           const path = file.path;
           this.plugin.enqueue(async () => {
@@ -2596,6 +3479,11 @@ class Surface {
         () => this.plugin.source(file, err.line || 1));
     }
   }
+  keyDialog(path,doc,table,save,foreign) {
+    new KeyDialog(this.plugin.app,doc,table,op => {
+      if (this.path === path && this.plugin.surfaces.has(this)) save(op);
+    },foreign).open();
+  }
   async exportSnapshot(format) {
     const path = this.path;
     try {
@@ -2617,8 +3505,8 @@ class Surface {
     const path = this.path;
     let after;
     try {
-      const base = stickyText ? derive(before, stickyText) : before;
-      after = derive(base, op, position);
+      const base = stickyText ? derive(before, stickyText, undefined, this.doc) : before;
+      after = derive(base, op, position, this.doc);
     } catch (err) { new Notice(err.message); return before; }
     this.plugin.enqueue(async () => {
       if (this.path !== path) throw Error("Открыта другая схема.");

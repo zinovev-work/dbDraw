@@ -31,10 +31,12 @@ statistics system_user table tablesample textsize then to top tran transaction t
 try_convert tsequal union unique unpivot update updatetext use user values varying view waitfor
 when where while with within writetext`.split(/\s+/));
 
+const quoteMssqlIdentifier = name => "[" + name.replace(/]/g, "]]") + "]";
+
 function sqlIdentifier(name, dialect) {
   const lower = name.toLowerCase();
   const simple = /^[\p{L}_][\p{L}\p{Nd}_]*$/u.test(name);
-  if (dialect === "mssql") return simple && !mssql.has(lower) ? name : "[" + name.replace(/]/g, "]]") + "]";
+  if (dialect === "mssql") return simple && !mssql.has(lower) ? name : quoteMssqlIdentifier(name);
   return simple && name === lower && !postgres.has(lower) ? name : '"' + name.replace(/"/g, '""') + '"';
 }
-module.exports = { sqlIdentifier };
+module.exports = { sqlIdentifier, quoteMssqlIdentifier };

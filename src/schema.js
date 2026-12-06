@@ -1,15 +1,17 @@
 "use strict";
+const { validate } = require("./validate");
+const { inspectReferences } = require("./wires");
 const { readSticky } = require("./stickies");
 
 // Spans use offsets in the complete Markdown note, including its original EOLs.
-const { ident, unquote, writeName } = require("./names");
-const { readIndex, validateIndex } = require("./indexes");
+const { ident, unquote, writeName, tableIdent, readTableName, columnList } = require("./names");
+const { readIndex, validateIndex, keyColumns } = require("./indexes");
 const sqlType = '(?:"[^"\\r\\n]+"|[\\p{L}_][\\p{L}\\p{N}_.$]*(?:\\([\\d\\s,]+\\))?(?:\\[\\])*)';
 const rx = (source, flags = "") => new RegExp(source, "dui" + flags);
-const tableLine = rx("^\\s*Table\\s+(" + ident + ")\\s*\\{\\s*$");
+const tableLine = rx("^\\s*Table\\s+(" + tableIdent + ")(?:\\s*\\[\\s*(pk)\\s*\\])?\\s*\\{\\s*$");
 const colLine = rx("^(\\s*)(" + ident + ")\\s+(" + sqlType + ")(?:\\s*\\[(.*)\\])?\\s*$");
 const noteSetting = /^\s*note\s*:\s*('(?:\\.|[^'\\])*')\s*$/di;
-const endpoint = "(" + ident + ")\\s*\\.\\s*(" + ident + ")";
+const endpoint = "(" + tableIdent + ")\\s*\\.\\s*(" + "(?:" + ident + "|\\(\\s*" + columnList + "\\s*\\)))";
 const refLine = rx("^\\s*Ref\\s*:\\s*" + endpoint + "\\s*([><-])\\s*" + endpoint + "\\s*$");
 const inlineRef = rx("^ref\\s*:\\s*([><-])\\s*" + endpoint + "$");
 
@@ -78,12 +80,21 @@ function readNote(match, base) {
   return { text: match[1].slice(1, -1).replace(/\\(['\\])/g, "$1"), range: span(match, 1, base) };
 }
 function point(m, group, base) {
-  return {
-    table: unquote(m[group]), column: unquote(m[group + 1]),
-    tableSpan: span(m, group, base), colSpan: span(m, group + 1, base)
-  };
+  const table = readTableName(m[group]);
+  const columnSpan = span(m,group+1,base);
+  const value = m[group+1];
+  if (value[0] !== "(") return { table, column:unquote(value), tableSpan:span(m,group,base), colSpan:columnSpan };
+  const fields = [...value.matchAll(new RegExp(ident,"gu"))];
+  const columns = fields.map(field => unquote(field[0]));
+  const colSpans = fields.map(field => [columnSpan[0]+field.index,columnSpan[0]+field.index+field[0].length]);
+  return { table, column:columns[0], ...(columns.length > 1 ? { columns } : {}),
+    tableSpan:span(m,group,base), colSpan:columnSpan, colSpans };
 }
 function relation(left, op, right, line, opSpan, attr) {
+  const a = left.columns ?? [left.column], b = right.columns ?? [right.column];
+  if (a.length !== b.length || new Set(a).size !== a.length || new Set(b).size !== b.length) {
+    throw new DiagramError(line.n, "Укажите одинаковое число неповторяющихся колонок с обеих сторон Ref.");
+  }
   const reverse = op === "<" || (op === "-" && !attr);
   return { from: reverse ? right : left, to: reverse ? left : right, op, opSpan, line, attr };
 }
@@ -108,9 +119,9 @@ function parseNote(text) {
       }
       const m = tableLine.exec(code);
       if (m) {
-        const name = unquote(m[1]);
+        const name = readTableName(m[1]);
         if (tables.some(t => t.name === name)) fail("Повторное имя таблицы " + name);
-        table = { name, nameSpan: span(m, 1, line.start), line, columns: [], indexes: [] };
+        table = { name, primary:!!m[2], nameSpan: span(m, 1, line.start), line, columns: [], indexes: [] };
         tables.push(table);
         continue;
       }
@@ -119,7 +130,6 @@ function parseNote(text) {
         refs.push(relation(point(r, 1, line.start), r[3], point(r, 4, line.start), line, span(r, 3, line.start)));
         continue;
       }
-      if (/^\s*ref\b/i.test(code) && /\.\s*\(/.test(code)) fail("Составной внешний ключ пока доступен только в тексте.");
       fail("Ожидалось Table имя { или Ref: таблица.поле > таблица.поле. Другие конструкции откройте в тексте.");
     }
     if (table.indexBlock && !table.indexBlock.close) {
@@ -133,6 +143,10 @@ function parseNote(text) {
       continue;
     }
     if (code.trim() === "}") {
+      const primaryIndexes = table.indexes.filter(index => index.primary);
+      if (primaryIndexes.length > 1 || (primaryIndexes.length && table.columns.some(c => c.attrs.some(a => a.key === "pk")))) {
+        fail("У таблицы может быть только один первичный ключ.");
+      }
       for (const index of table.indexes) {
         try { validateIndex(table, index, index); }
         catch (err) { throw new DiagramError(index.line.n, err.message); }
@@ -182,7 +196,7 @@ function parseNote(text) {
         refs.push(relation({ table: table.name, column: name }, r[1], point(r, 2, start), line, span(r, 1, start), attr));
       } else {
         const key = value.toLowerCase().replace(/\s+/g, " ").replace(/^primary key$/, "pk");
-        if (!["pk", "unique", "not null", "null", "increment"].includes(key)) fail("Параметр «" + value + "» пока доступен только в тексте.");
+        if (!["pk", "unique", "not null", "null", "increment", "fk"].includes(key)) fail("Параметр «" + value + "» пока доступен только в тексте.");
         attr.key = key;
       }
       col.attrs.push(attr);
@@ -190,27 +204,17 @@ function parseNote(text) {
     if (!col.attrs.length) fail("Проверьте список параметров колонки.");
   }
   if (table) throw new DiagramError(table.line.n, "Закройте таблицу " + table.name + " символом }.");
-  for (const ref of refs) {
-    for (const p of [ref.from, ref.to]) {
-      if (!tables.find(t => t.name === p.table)?.columns.some(c => c.name === p.column)) {
-        throw new DiagramError(ref.line.n, "Нет колонки " + p.table + "." + p.column);
-      }
-    }
-  }
-  return { text, block, tables, refs, notes, eol: text.slice(block.open.start, block.open.end).endsWith("\r\n") ? "\r\n" : "\n" };
+  const doc = { text, block, tables, refs, notes, eol: text.slice(block.open.start, block.open.end).endsWith("\r\n") ? "\r\n" : "\n" };
+  const references = inspectReferences(doc);
+  doc.validRefs = references.valid;
+  doc.diagnostics = validate(doc,references);
+  return doc;
 }
 
 // Single-column candidate keys bound the number of referencing rows per parent.
 function uniqueColumns(doc) {
-  const result = new Map();
-  for (const table of doc.tables) {
-    const columns = new Set(table.columns.filter(c => c.attrs.some(a => a.key === "unique")).map(c => c.name));
-    const pk = table.columns.filter(c => c.attrs.some(a => a.key === "pk"));
-    if (pk.length === 1) columns.add(pk[0].name);
-    for (const index of table.indexes) if (index.unique && index.columns.length === 1) columns.add(index.columns[0]);
-    result.set(table.name, columns);
-  }
-  return result;
+  return new Map(doc.tables.map(table => [table.name,
+    new Set(keyColumns(table).filter(columns => columns.length === 1).map(columns => columns[0]))]));
 }
 module.exports = { uniqueColumns, parseNote, writeName, validType, DiagramError };
 

@@ -78,9 +78,9 @@ test("delete and unlink preserve neighbouring settings, comments and other relat
   const more = wrap("Table a {\n  id int\n  x int [ref: > a.id, unique, ref: > a.id]\n}\n");
   assert.match(edit(more,{kind:"dropColumn",table:"a",column:"id"}), /x int \[unique\]/);
 });
-test("guard unsupported statements, duplicate names and broken references", () => {
-  for (const invalid of ["Table a {\n", "Ref: a.(a,b) > b.(a,b)\n", "Enum color {\n}\n",
-    "Table a {\n a int\n a bool\n}\n", "Table a {\n a int [unknown]\n}\n", "Ref: x.x > x.y\n"]) {
+test("guard unsupported statements and duplicate names", () => {
+  for (const invalid of ["Table a {\n", "Ref: a.(a,b) > b.a\n", "Enum color {\n}\n",
+    "Table a {\n a int\n a bool\n}\n", "Table a {\n a int [unknown]\n}\n"]) {
     assert.throws(() => parseNote(wrap(invalid)), e => Number.isInteger(e.line));
   }
   assert.throws(() => edit(sample,{kind:"renameTable",table:"orders",name:"users"}));

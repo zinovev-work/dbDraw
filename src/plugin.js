@@ -2,11 +2,11 @@
 
 const { Plugin, ItemView, Modal, Notice, Menu, MarkdownRenderChild, MarkdownView, TFile, TFolder, normalizePath, addIcon, removeIcon } = require("obsidian");
 const { parseNote } = require("./schema");
-const { decodeLayout, readLimits } = require("./layout");
+const { decodeLayout, readLimits, domainsEnabled } = require("./layout");
 const { renderCanvas, element, button } = require("./canvas");
 const { layoutPath, readPair, derive, same, writePair } = require("./storage");
-const { formatIndex, parseIndexInput, validateIndex } = require("./indexes");
-const { writeName } = require("./names");
+const { formatIndex, parseIndexInput, validateIndex, primaryColumns } = require("./indexes");
+const { writeName, domainOf, assignDomain, parseColumns } = require("./names");
 const { SqlDialog } = require("./sql-dialog");
 const { snapshotData } = require("./snapshot-desktop");
 const { saveFile } = require("./save-file");
@@ -107,9 +107,9 @@ class IndexDialog extends Modal {
 }
 
 class CanvasPropertiesDialog extends Modal {
-  constructor(app, limits, save) {
+  constructor(app, limits, domainColoring, save) {
     super(app);
-    this.limits = limits; this.save = save;
+    Object.assign(this, { limits, domainColoring, save });
   }
   onOpen() {
     this.setTitle("Свойства холста");
@@ -122,17 +122,133 @@ class CanvasPropertiesDialog extends Modal {
     };
     const columns = count("Максимум видимых колонок", this.limits.columns);
     const indexes = count("Максимум видимых индексов", this.limits.indexes);
+    const label = element(form, "label", "dbd-checkbox");
+    const domain = element(label, "input");
+    domain.type = "checkbox"; domain.checked = this.domainColoring;
+    element(label, "span", "", "Раскрашивать по домену");
     const message = element(form, "div", "dbd-message");
     message.setAttribute("role", "alert");
     element(form, "button", "mod-cta", "Сохранить").type = "submit";
     form.onsubmit = e => {
       e.preventDefault();
       try {
-        this.save(readLimits({ columns:Number(columns.value), indexes:Number(indexes.value) }));
+        const limits = readLimits({ columns:Number(columns.value), indexes:Number(indexes.value) });
+        const domainColoring = domain.checked === this.domainColoring ? undefined : domain.checked;
+        this.save({ kind:"layout", limits, domainColoring });
         this.close();
       } catch (error) { message.textContent = error.message; }
     };
     columns.focus();
+  }
+}
+
+class DomainDialog extends Modal {
+  constructor(app, model, table, save) {
+    super(app);
+    Object.assign(this, { model, table, save });
+  }
+  onOpen() {
+    this.setTitle("Назначить домен · " + this.table);
+    const form = element(this.contentEl, "form", "dbd-form");
+    const input = element(element(form, "label", "", "Имя домена"), "input");
+    const domain = domainOf(this.table);
+    input.value = domain ? writeName(domain) : "";
+    element(form, "small", "", "Оставьте поле пустым, чтобы убрать текущий префикс.");
+    const message = element(form, "div", "dbd-message");
+    message.setAttribute("role","alert");
+    element(form, "button", "mod-cta", "Сохранить").type = "submit";
+    form.onsubmit = event => {
+      event.preventDefault();
+      try {
+        const name = assignDomain(this.table,input.value);
+        if (name !== this.table) {
+          if (this.model.tables.some(table => table.name === name)) throw Error("Имя таблицы уже занято.");
+          this.save(name);
+        }
+        this.close();
+      } catch (error) { message.textContent = error.message; }
+    };
+    input.focus();
+    input.select();
+  }
+}
+
+class KeyDialog extends Modal {
+  constructor(app, model, name, save, foreign) {
+    super(app);
+    Object.assign(this,{ model,name,save,foreign });
+  }
+  onOpen() {
+    const table = this.model.tables.find(t => t.name === this.name);
+    this.setTitle((this.foreign ? "Составная связь" : "Первичный ключ") + " · " + table.name);
+    const form = element(this.contentEl,"form","dbd-form");
+    const fields = (label,owner) => {
+      const input = element(element(form,"label","",label),"input");
+      input.placeholder = "column_1, column_2";
+      const hint = element(form,"small","");
+      const describe = table => { hint.textContent = table.columns.map(col => writeName(col.name)).join(", "); };
+      describe(owner);
+      return { input,describe };
+    };
+    const left = fields(this.foreign ? "Колонки внешнего ключа" : "Колонки первичного ключа по порядку",table);
+    let target, right;
+    if (this.foreign) {
+      target = element(element(form,"label","","Родительская таблица"),"select");
+      for (const table of this.model.tables) element(target,"option","",table.name).value = table.name;
+      target.value = this.model.tables.find(t => t !== table)?.name ?? table.name;
+      const owner = () => this.model.tables.find(t => t.name === target.value);
+      right = fields("Колонки родительского ключа в соответствующем порядке",owner());
+      target.onchange = () => right.describe(owner());
+    } else {
+      left.input.value = primaryColumns(table).map(column => writeName(column)).join(", ");
+      element(form,"small","","Оставьте поле пустым, чтобы удалить первичный ключ.");
+    }
+    const message = element(form,"div","dbd-message");
+    message.setAttribute("role","alert");
+    element(form,"button","mod-cta","Сохранить").type = "submit";
+    const checked = (owner,value) => {
+      const list = parseColumns(value);
+      if (new Set(list).size !== list.length) throw Error("Колонки ключа не должны повторяться.");
+      for (const name of list) if (!owner.columns.some(col => col.name === name)) {
+        throw Error("Нет колонки " + owner.name + "." + name + ".");
+      }
+      return list;
+    };
+    form.onsubmit = event => {
+      event.preventDefault();
+      try {
+        const columns = left.input.value.trim() ? checked(table,left.input.value) : [];
+        if (!this.foreign) this.save({ kind:"setPrimary", table:table.name, columns });
+        else {
+          const owner = this.model.tables.find(t => t.name === target.value);
+          const targetColumns = checked(owner,right.input.value);
+          if (columns.length < 2 || columns.length !== targetColumns.length) {
+            throw Error("Выберите не менее двух колонок с каждой стороны. Их количество должно совпадать.");
+          }
+          this.save({ kind:"link", table:table.name, column:columns[0], columns, exactDirection:true,
+            targetTable:owner.name, targetColumn:targetColumns[0], targetColumns });
+        }
+        this.close();
+      } catch (error) { message.textContent = error.message; }
+    };
+    left.input.focus();
+  }
+}
+
+class ArrangeDialog extends Modal {
+  constructor(app, count, apply) {
+    super(app);
+    this.count = count;
+    this.apply = apply;
+  }
+  onOpen() {
+    this.setTitle("Упорядочить схему?");
+    element(this.contentEl, "p", "", `Новые позиции получат карточки (${this.count}). Действие можно отменить.`);
+    const actions = element(this.contentEl, "div", "modal-button-container");
+    element(actions, "button", "mod-cta", "Упорядочить").onclick = () => { this.close(); this.apply(); };
+    const cancel = element(actions, "button", "", "Отмена");
+    cancel.onclick = () => this.close();
+    cancel.focus();
   }
 }
 
@@ -141,6 +257,8 @@ class Surface {
     this.plugin = plugin; this.el = el; this.preview = preview;
     this.history = []; this.revision = 0; this.camera = { x: 0, y: 0, z: 1 };
     this.scroll = new Map();
+    this.problemPanel = { open:false };
+    this.filter = {};
   }
   attach(path) {
     if (path !== this.path) {
@@ -148,6 +266,8 @@ class Surface {
       this.snapshotView = null;
       this.camera = { x: 0, y: 0, z: 1 };
       this.scroll = new Map();
+      this.problemPanel = { open:false };
+      this.filter = {};
     }
     this.path = path;
     this.plugin.surfaces.add(this);
@@ -172,12 +292,15 @@ class Surface {
       if (this.history.length && !same(this.history.at(-1).after, snap)) this.history = [];
       const initial = !this.snapshot;
       this.snapshot = snap;
-      const doc = parseNote(snap.text);
+      const doc = this.doc?.text === snap.text ? this.doc : parseNote(snap.text);
+      this.doc = doc;
       const layout = decodeLayout(snap.raw);
       this.dispose?.();
       // A blur and the following click can both belong to this render before the first write finishes.
       let editBase = snap;
       this.dispose = renderCanvas(this.el, { doc, layout, camera: this.camera, scroll: this.scroll, title: file.basename, initial, focus,
+        problemPanel: this.problemPanel,
+        filter: this.filter,
         setSnapshotView: read => { this.snapshotView = read; },
         onSnapshot: format => this.exportSnapshot(format),
         canUndo: !!this.history.length, onUndo: () => this.undo(),
@@ -186,12 +309,34 @@ class Surface {
         onEdit: this.preview ? null : (op, p, f, stickyText) => {
           editBase = this.edit(op, p, f, editBase, stickyText);
         },
+        onArrange: plan => {
+          const path = file.path, before = editBase;
+          const apply = () => this.plugin.enqueue(async () => {
+            if (this.path !== path || !this.plugin.surfaces.has(this)) throw Error("Откройте исходную схему.");
+            const after = derive(before, { kind:"layout", arrangement:plan }, undefined, doc);
+            await this.saveEdit(before,after,{ fit:true });
+            if (plan.cut.length) {
+              const edges = plan.cut.map(({ from,to }) => from + " → " + to).join(", ");
+              new Notice("Для расчёта слоёв пропущены связи в циклах. " + edges);
+            }
+          },this);
+          if (plan.confirm) new ArrangeDialog(this.plugin.app,plan.tables.length+plan.notes.length,apply).open();
+          else apply();
+        },
         onProperties: save => {
           const path = file.path;
-          new CanvasPropertiesDialog(this.plugin.app, layout.limits, limits => {
-            if (this.path === path && this.plugin.surfaces.has(this)) save({ kind:"layout", limits });
+          new CanvasPropertiesDialog(this.plugin.app, layout.limits, domainsEnabled(doc,layout), op => {
+            if (this.path === path && this.plugin.surfaces.has(this)) save(op);
           }).open();
         },
+        onDomain: (table, save) => {
+          const path = file.path;
+          new DomainDialog(this.plugin.app, doc, table, name => {
+            if (this.path === path && this.plugin.surfaces.has(this)) save(name);
+          }).open();
+        },
+        onComposite: (table,save) => this.keyDialog(file.path,doc,table,save,true),
+        onPrimary: (table,save) => this.keyDialog(file.path,doc,table,save,false),
         onFocusSticky: (noteId, field) => {
           const path = file.path;
           this.plugin.enqueue(async () => {
@@ -244,6 +389,11 @@ class Surface {
         () => this.plugin.source(file, err.line || 1));
     }
   }
+  keyDialog(path,doc,table,save,foreign) {
+    new KeyDialog(this.plugin.app,doc,table,op => {
+      if (this.path === path && this.plugin.surfaces.has(this)) save(op);
+    },foreign).open();
+  }
   async exportSnapshot(format) {
     const path = this.path;
     try {
@@ -265,8 +415,8 @@ class Surface {
     const path = this.path;
     let after;
     try {
-      const base = stickyText ? derive(before, stickyText) : before;
-      after = derive(base, op, position);
+      const base = stickyText ? derive(before, stickyText, undefined, this.doc) : before;
+      after = derive(base, op, position, this.doc);
     } catch (err) { new Notice(err.message); return before; }
     this.plugin.enqueue(async () => {
       if (this.path !== path) throw Error("Открыта другая схема.");

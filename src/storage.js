@@ -11,8 +11,8 @@ async function readPair(vault, file) {
   const [text, raw] = await Promise.all([vault.read(file), side ? vault.read(side) : null]);
   return { text, raw };
 }
-function derive(before, op, position) {
-  const doc = parseNote(before.text);
+function derive(before, op, position, cached) {
+  const doc = cached?.text === before.text ? cached : parseNote(before.text);
   const raw = layoutChange(before.raw, doc, op, position);
   const text = (op.kind === "layout" || op.kind === "route") ? before.text : applyEdit(doc, op);
   return { text, raw };
@@ -46,6 +46,9 @@ async function writePair(vault, file, before, after, ensureEditorClean = () => {
     if (before.text !== after.text) {
       ensureEditorClean(before.text);
       await swap(vault, file, before.text, after.text);
+    } else if (changedLayout) {
+      if (await vault.read(file) !== before.text) throw conflict();
+      ensureEditorClean(before.text);
     }
   } catch (error) {
     if (changedLayout) await writeLayout(vault, side, after.raw, before.raw);

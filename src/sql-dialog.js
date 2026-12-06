@@ -1,7 +1,7 @@
 "use strict";
 const { Modal, Notice } = require("obsidian");
 const { element } = require("./canvas");
-const { importSQL } = require("./sql-import");
+const { previewImport } = require("./sql-import");
 const { saveFile } = require("./save-file");
 const { sqlExport } = require("./sql-export");
 
@@ -22,20 +22,48 @@ class SqlDialog extends Modal {
     input.rows = 12; input.spellcheck = false; input.readOnly = !importing;
     const message = element(form, "div", "dbd-message");
     message.setAttribute("role","alert");
-    const submit = element(form, "button", "mod-cta", importing ? "Импортировать" : "Сохранить SQL как…");
+    const preview = importing ? element(form, "div", "dbd-import-preview") : null;
+    const submit = element(form, "button", "mod-cta", importing ? "Предпросмотр импорта" : "Сохранить SQL как…");
     submit.type = "submit";
+    let pending;
+    let fileRead = 0;
+    function clearPreview() {
+      pending = null;
+      preview.replaceChildren();
+      preview.hidden = true;
+      submit.textContent = "Предпросмотр импорта";
+      message.textContent = "";
+    }
+    function showPreview(data) {
+      const columns = data.tables.reduce((sum,table) => sum+table.columns.length,0);
+      element(preview,"strong","",`Таблиц: ${data.tables.length} · Колонок: ${columns} · Индексов: ${data.indexes.length} · Связей: ${data.references.length}`);
+      const list = element(preview,"ul","");
+      for (const {name,columns} of data.tables) element(list,"li","",name + " (" + columns.join(", ") + ")");
+      for (const {table,name,columns} of data.indexes) element(list,"li","",table + " — " + name + " (" + columns.join(", ") + ")");
+      for (const ref of data.references) element(list,"li","",ref);
+      preview.hidden = false;
+      submit.textContent = "Применить импорт";
+    }
     if (importing) {
+      clearPreview();
+      input.oninput = () => { fileRead++; clearPreview(); };
+      dialect.onchange = clearPreview;
       const file = element(element(form, "label", "", "Открыть SQL-файл"), "input");
       file.type = "file"; file.accept = ".sql,text/plain";
       file.onchange = async () => {
         const chosen = file.files[0];
         if (!chosen) return;
+        const request = ++fileRead;
+        clearPreview();
         try {
           const bytes = new Uint8Array(await chosen.arrayBuffer());
+          if (request !== fileRead) return;
           const encoding = bytes[0] === 255 && bytes[1] === 254 ? "utf-16le" : bytes[0] === 254 && bytes[1] === 255 ? "utf-16be" : "utf-8";
           input.value = new TextDecoder(encoding,{fatal:true}).decode(bytes);
-          message.textContent = "";
-        } catch { message.textContent = "Сохраните файл как UTF-8 или UTF-16 с меткой BOM."; }
+          clearPreview();
+        } catch {
+          if (request === fileRead) message.textContent = "Сохраните файл как UTF-8 или UTF-16 с меткой BOM.";
+        }
       };
     } else {
       dialect.onchange = () => {
@@ -53,8 +81,17 @@ class SqlDialog extends Modal {
       if (submit.disabled) return;
       submit.disabled = true;
       try {
-        if (importing) await this.apply(importSQL(this.diagram,input.value,dialect.value));
-        else {
+        if (importing) {
+          if (pending?.sql !== input.value || pending?.dialect !== dialect.value) {
+            clearPreview();
+            const data = previewImport(this.diagram,input.value,dialect.value);
+            pending = { sql:input.value,dialect:dialect.value,text:data.text };
+            showPreview(data);
+            submit.disabled = false;
+            return;
+          }
+          await this.apply(pending.text);
+        } else {
           const suggested = this.file.path.replace(/\.md$/i,"") + "." + dialect.value + ".sql";
           const path = await saveFile(this.app,this.contentEl.ownerDocument.defaultView,suggested,"sql",input.value);
           if (!path) { submit.disabled = false; return; }

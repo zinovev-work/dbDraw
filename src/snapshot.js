@@ -1,8 +1,10 @@
 "use strict";
 
-const { WIDTH, HEAD, ROW, accentColor, cardOrder, positions } = require("./layout");
-const { formatIndex } = require("./indexes");
-const { relationViews, wireGeometry } = require("./wires");
+const { WIDTH, HEAD, ROW, accentColor, cardOrder, positions, domainPalette } = require("./layout");
+const { domainOf } = require("./names");
+const { uniqueColumns } = require("./schema");
+const { formatIndex, primaryColumns } = require("./indexes");
+const { endpointColumns, relationViews, wireGeometry } = require("./wires");
 
 const PADDING = 40;
 const FALLBACK_FONT = "system-ui, sans-serif";
@@ -36,8 +38,9 @@ function buildSnapshot(doc, layout, style, view = {}) {
     background, card, border, text, muted, dark, font = FALLBACK_FONT, mono = FALLBACK_MONO,
     measure = (value, size) => [...value].length * size * 0.7
   } = style;
-  const relations = relationViews(doc, layout);
-  const foreign = new Set(relations.map(({ child }) => JSON.stringify([child.table, child.column])));
+  const relations = relationViews(doc, layout, uniqueColumns(doc));
+  const domains = domainPalette(doc,layout);
+  const foreign = new Set(relations.flatMap(({ child }) => endpointColumns(child).map(column => JSON.stringify([child.table,column]))));
   const label = (value,x,y,size,extra = "") =>
     `<text x="${x}" y="${y}" font-size="${size}"${extra}>${escapeXML(value)}</text>`;
   const subdued = ` fill="${escapeXML(muted)}"`;
@@ -53,12 +56,13 @@ function buildSnapshot(doc, layout, style, view = {}) {
     const indexes = table.indexes.slice(firstIndex, firstIndex + layout.limits.indexes);
     const hiddenColumns = table.columns.length > columns.length;
     const hiddenIndexes = table.indexes.length > indexes.length;
+    const pk = primaryColumns(table);
     const fields = columns.map(col => {
       const keys = new Set(col.attrs.map(a => a.key));
-      const flags = [keys.has("pk") && "PK", foreign.has(JSON.stringify([table.name,col.name])) && "FK",
+      const flags = [pk.includes(col.name) && "PK", (keys.has("fk") || foreign.has(JSON.stringify([table.name,col.name]))) && "FK",
         keys.has("unique") && "UQ"].filter(Boolean).join(" ");
       const required = keys.has("not null") || keys.has("increment") || /^(small|big)?serial$/i.test(col.type) ||
-        (keys.has("pk") && !keys.has("null"));
+        (pk.includes(col.name) && !keys.has("null"));
       return { col, flags, required };
     });
     let nameWidth = 80, typeWidth = 60;
@@ -69,7 +73,7 @@ function buildSnapshot(doc, layout, style, view = {}) {
       typeWidth = Math.max(typeWidth, measure(col.type,11,false,true));
       if (col.note) width = Math.max(width, 24 + measure(col.note.text,10));
     }
-    const indexLabels = indexes.map(i => (i.unique ? "UX  " : "") + formatIndex(i));
+    const indexLabels = indexes.map(i => (i.primary ? "PK  " : i.unique ? "UX  " : "") + formatIndex(i));
     for (const value of indexLabels) width = Math.max(width, 24 + measure(value,11,false,true));
     width = Math.ceil(Math.max(width, nameWidth + typeWidth + 112));
     const header = HEAD + (table.note ? 10 : 0);
@@ -141,7 +145,11 @@ function buildSnapshot(doc, layout, style, view = {}) {
   const paths = [];
   for (const { ref, child, one, settings } of relations) {
     const from = cards.get("table:" + ref.from.table), to = cards.get("table:" + ref.to.table);
-    const { path, tip } = wireGeometry(from,to,from.y+from.endpoint(ref.from.column),to.y+to.endpoint(ref.to.column),
+    const anchor = (card,end) => {
+      const columns = endpointColumns(end);
+      return card.y + columns.reduce((sum,column) => sum+card.endpoint(column),0)/columns.length;
+    };
+    const { path, tip } = wireGeometry(from,to,anchor(from,ref.from),anchor(to,ref.to),
       settings?.via,one ? null : child === ref.from);
     for (const d of tip ? [path,tip] : [path]) {
       // A Bézier segment lies within the bounds of its control points.
@@ -155,12 +163,14 @@ function buildSnapshot(doc, layout, style, view = {}) {
   const objects = cardOrder(doc,layout.stack).map(id => {
     const item = cards.get(id);
     const { width:w, height:h, color } = item;
+    const domainColor = !item.sticky && domains.get(domainOf(item.key));
+    const headerColor = domainColor ? accentColor(domainColor,dark) : color;
     return [
       `<g data-kind="${item.sticky ? "note" : "table"}" transform="translate(${item.x} ${item.y})">`,
       rect(0,0,w,h,card,` rx="9" stroke="${escapeXML(border)}"`),
       item.sticky ? rect(0,0,w,h,color,' rx="9" fill-opacity=".16"') : "",
-      item.header ? rect(0,0,w,item.header,color,' rx="9" fill-opacity=".18"') : "",
-      item.header ? rect(5,0,w-10,3,color,' rx="1.5"') : "",
+      item.header ? rect(0,0,w,item.header,headerColor,' rx="9" fill-opacity=".18"') : "",
+      item.header ? rect(5,0,w-10,3,headerColor,' rx="1.5"') : "",
       ...item.body, "</g>"
     ].join("\n");
   });

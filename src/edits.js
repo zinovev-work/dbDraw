@@ -1,10 +1,11 @@
 "use strict";
 
 const { parseNote, writeName, validType, uniqueColumns } = require("./schema");
-const { inferredReverse, sameWire } = require("./wires");
+const { endpointColumns, endpointText, operationEnds, keyGroups, inferredReverse, sameWire } = require("./wires");
+const { writeTableName } = require("./names");
 const { editSticky } = require("./stickies");
 
-const { indexDBML, indexInsertion, validateIndex } = require("./indexes");
+const { indexDBML, indexInsertion, validateIndex, primaryColumns } = require("./indexes");
 
 function applyEdit(doc, op) {
   if (op.noteId !== undefined) {
@@ -23,7 +24,12 @@ function applyEdit(doc, op) {
     throw Error("Колонка была изменена.");
   }
   const encode = (name, range) => writeName(name, text[range[0]] === '"');
-  function rename(range) { if (range) put(range, encode(op.name, range)); }
+  function rename(range) {
+    if (!range) return;
+    const original = text.slice(...range);
+    const value = op.kind === "renameTable" ? writeTableName(op.name,/^"[^"]+"$/.test(original)) : encode(op.name,range);
+    put(range,value);
+  }
   function addAttr(column, value) {
     if (column.settings) insert(column.attrs.at(-1).range[1], ", " + value);
     else insert(column.typeSpan[1], " [" + value + "]");
@@ -39,7 +45,7 @@ function applyEdit(doc, op) {
     removeAttr(owner, ref.attr);
   }
   function matches(p) {
-    return p.table === op.table && (op.kind !== "dropColumn" || p.column === op.column);
+    return p.table === op.table && (op.kind !== "dropColumn" || endpointColumns(p).includes(op.column));
   }
   function removeIndexes(removed) {
     if (!removed.length) return;
@@ -49,6 +55,25 @@ function applyEdit(doc, op) {
     else for (const item of removed) put([item.line.start, item.line.end], "");
   }
   switch (op.kind) {
+    case "setPrimary": {
+      const columns = op.columns;
+      const previous = table.indexes.find(index => index.primary);
+      const current = primaryColumns(table);
+      if (columns.length === current.length && columns.every((column,i) => column === current[i])) break;
+      const key = { name:previous?.name ?? "", columns, primary:true };
+      if (columns.length) {
+        validateIndex(table,key,previous);
+        if (previous) put(previous.range,indexDBML(key));
+        else {
+          const change = indexInsertion(table,[key],eol);
+          insert(change.at,change.text);
+        }
+      } else if (previous) removeIndexes([previous]);
+      for (const column of table.columns) for (const attr of column.attrs) {
+        if (attr.key === "pk") removeAttr(column,attr);
+      }
+      break;
+    }
     case "addIndex":
     case "editIndex":
     case "dropIndex": {
@@ -88,7 +113,7 @@ function applyEdit(doc, op) {
       if (tables.some(t => t.name === op.name)) throw Error("Имя таблицы уже занято.");
       const at = doc.block.close.start;
       const blank = tables.length && !text.slice(0, at).endsWith(eol + eol) ? eol : "";
-      insert(at, blank + "Table " + writeName(op.name) + " {" + eol + "}" + eol);
+      insert(at, blank + "Table " + writeTableName(op.name) + " {" + eol + "}" + eol);
       break;
     }
     case "addColumn": {
@@ -106,7 +131,10 @@ function applyEdit(doc, op) {
         if (name === col.name) rename(index.spans[i]);
       });
       for (const ref of refs) for (const p of [ref.from, ref.to]) {
-        if (p.table === table.name && p.column === col.name) rename(p.colSpan);
+        if (p.table !== table.name) continue;
+        endpointColumns(p).forEach((column,i) => {
+          if (column === col.name) rename(p.colSpans?.[i] ?? p.colSpan);
+        });
       }
       break;
     case "setType":
@@ -122,29 +150,30 @@ function applyEdit(doc, op) {
       break;
     }
     case "link": {
-      let from = { table:table.name, column:col.name };
-      let to = { table:op.targetTable, column:op.targetColumn };
-      if (!tables.find(t => t.name === to.table)?.columns.some(c => c.name === to.column)) throw Error("Нет целевой колонки.");
-      if (inferredReverse({from,to}, uniqueColumns(doc))) [from,to] = [to,from];
+      let { from,to } = operationEnds(op);
+      const valid = (end, owner) => owner && endpointColumns(end).every(column => owner.columns.some(c => c.name === column));
+      const left = endpointColumns(from), right = endpointColumns(to);
+      if (!left.length || left.length !== right.length || new Set(left).size !== left.length || new Set(right).size !== right.length) {
+        throw Error("Укажите одинаковое число неповторяющихся колонок.");
+      }
+      if (!valid(from,table) || !valid(to,tables.find(t => t.name === to.table))) throw Error("Нет колонки связи.");
+      if (!op.exactDirection && inferredReverse({from,to}, uniqueColumns(doc),keyGroups(doc))) [from,to] = [to,from];
       if (refs.some(r => sameWire(r,{from,to}) || sameWire(r,{from:to,to:from}))) throw Error("Такая связь уже есть.");
-      insert(doc.block.close.start, "Ref: " + writeName(from.table) + "." + writeName(from.column) + " > " +
-        writeName(to.table) + "." + writeName(to.column) + eol);
+      insert(doc.block.close.start, "Ref: " + endpointText(from) + " > " + endpointText(to) + eol);
       break;
     }
     case "cardinality":
     case "unlink": {
-      const ref = refs.find(r => (op.offset === undefined || r.opSpan[0] === op.offset) && r.from.table === table.name && r.from.column === op.column &&
-        r.to.table === op.targetTable && r.to.column === op.targetColumn);
+      const ref = refs.find(r => (op.offset === undefined || r.opSpan[0] === op.offset) && sameWire(r,operationEnds(op)));
       if (!ref) throw Error("Связь была изменена.");
       if (op.kind === "unlink") { removeRef(ref); break; }
       const leftWasFK = ref.op === ">" || (ref.op === "-" && !!ref.attr);
       const leftIsFK = leftWasFK !== !!op.reverse;
       const sign = op.one ? "-" : (leftIsFK ? ">" : "<");
-      const endpoint = p => writeName(p.table) + "." + writeName(p.column);
       const child = op.reverse ? ref.to : ref.from, parent = op.reverse ? ref.from : ref.to;
       if (op.one && ref.attr && !leftIsFK) {
         removeRef(ref);
-        insert(doc.block.close.start, "Ref: " + endpoint(parent) + " - " + endpoint(child) + eol);
+        insert(doc.block.close.start, "Ref: " + endpointText(parent) + " - " + endpointText(child) + eol);
       } else {
         if (op.one && !ref.attr && leftIsFK) {
           const from = [ref.from.tableSpan[0], ref.from.colSpan[1]];

@@ -15,6 +15,7 @@ class Element {
     this.children = [];
   }
   appendChild(child) { this.children.push(child); }
+  replaceChildren() { this.children = []; }
   setAttribute(name, value) { this[name] = value; }
   find(tag) {
     if (this.tagName === tag) return this;
@@ -65,6 +66,13 @@ test("SQL forms open with Obsidian's read-only Modal.doc and submit the diagram 
     importer.contentEl.find("select").value = dialect;
     importer.contentEl.find("textarea").value = "CREATE TABLE orders (id int PRIMARY KEY);";
     await submit(importer);
+    assert.equal(imported,undefined);
+    assert.equal(importer.contentEl.find("button").textContent,"Применить импорт");
+    importer.contentEl.find("textarea").value = "CREATE TABLE orders (id int PRIMARY KEY, total int);";
+    await submit(importer);
+    assert.equal(imported,undefined);
+    await submit(importer);
+    assert.match(imported,/total int/);
     assert.equal(importer.closed,true);
 
     const exporter = new SqlDialog(app,parseNote(imported),file,false);

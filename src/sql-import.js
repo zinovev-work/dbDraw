@@ -1,5 +1,8 @@
 "use strict";
+const { writeTableName } = require("./names");
+const { endpointText, endpointLabel, endpointColumns } = require("./wires");
 const { writeName, validType, parseNote } = require("./schema");
+const refKey = ({ from,to }) => JSON.stringify([from.table,endpointColumns(from),to.table,endpointColumns(to)]);
 const { indexInsertion, validateIndex } = require("./indexes");
 const { typeSQL } = require("./sql-types");
 
@@ -62,7 +65,7 @@ function importSQL(doc, sql, dialect) {
     return parts;
   }
   function tableName(parts = path()) {
-    if (!parts.length || parts.length > 2 || parts.some(p => !p || p.includes("."))) fail("Укажите таблицу как имя или схема.имя.");
+    if (!parts.length || parts.length > 3 || parts.some(p => !p || p.includes("."))) fail("Укажите таблицу как имя, схема.имя или база.схема.имя.");
     return parts.join(".");
   }
   function literal() {
@@ -107,8 +110,10 @@ function importSQL(doc, sql, dialect) {
   function foreign(table, columns, line) {
     need("REFERENCES");
     const target = tableName(), fields = columnList();
-    if (columns.length !== 1 || fields.length !== 1) fail("Составные внешние ключи пока не поддерживаются.",line);
-    constraints.push({kind:"ref",table, columns,target,field:fields[0],line});
+    if (columns.length !== fields.length || new Set(columns).size !== columns.length || new Set(fields).size !== fields.length) {
+      fail("У внешнего ключа должно быть одинаковое число неповторяющихся колонок по обеим сторонам.",line);
+    }
+    constraints.push({kind:"ref",table,columns,target,fields,line});
   }
   function constraint(table) {
     const line = at().line;
@@ -221,7 +226,9 @@ function importSQL(doc, sql, dialect) {
     comments.push({table,field,value:eat("NULL") ? "" : literal(),line});
   }
   function descriptionMS(line) {
-    const proc = path().join(".").toLowerCase();
+    const parts = path();
+    const database = parts.length === 3 ? parts.shift() : undefined;
+    const proc = parts.join(".").toLowerCase();
     if (!["sp_addextendedproperty","sys.sp_addextendedproperty"].includes(proc)) fail("Поддерживается только sp_addextendedproperty.",line);
     const keys = ["name","value","level0type","level0name","level1type","level1name","level2type","level2name"];
     const args = new Map();
@@ -236,7 +243,7 @@ function importSQL(doc, sql, dialect) {
         args.get("level0type")?.toUpperCase() !== "SCHEMA" || args.get("level1type")?.toUpperCase() !== "TABLE" ||
         !args.has("level0name") || !args.has("level1name") || args.has("level2type") !== args.has("level2name") ||
         (args.has("level2type") && args.get("level2type").toUpperCase() !== "COLUMN")) fail("Ожидалось MS_Description таблицы или колонки.",line);
-    let table = tableName([args.get("level0name"),args.get("level1name")]);
+    const table = tableName([...(database ? [database] : []),args.get("level0name"),args.get("level1name")]);
     comments.push({table,field:args.get("level2name"),value:args.get("value"),line});
   }
   while (at().kind !== "end") {
@@ -256,12 +263,25 @@ function importSQL(doc, sql, dialect) {
       need("ON");
     } else fail("Неподдерживаемая команда или параметр «" + at().raw + "».");
   }
-  if (!tables.size && !indexes.length) fail("Добавьте CREATE TABLE или CREATE INDEX для импорта.");
+  if (!tables.size && !indexes.length && !constraints.some(c => c.kind === "ref")) fail("Добавьте CREATE TABLE, CREATE INDEX или внешний ключ для импорта.");
   const refs = [];
+  const referenceKeys = new Set(doc.refs.map(refKey));
+  const addedKeys = [];
+  const reservedNames = new Set([...doc.tables.flatMap(t => [t.name.split(".").at(-1), ...t.indexes.map(index => index.name)]),
+    ...tables.keys()].map(name => name.split(".").at(-1)).concat(indexes.map(item => item.index.name)));
+  let nextUnique = 1;
+  function uniqueName() {
+    let name;
+    do { name = "dbdraw_unique_" + nextUnique++; } while (reservedNames.has(name));
+    reservedNames.add(name);
+    return name;
+  }
+  const existingTables = new Map(doc.tables.map(table => [table.name, new Set(table.columns.map(col => col.name))]));
   for (const c of constraints) {
     const t = tables.get(c.table);
-    if (!t) fail("Нет импортируемой таблицы " + c.table + ".",c.line);
-    for (const id of c.columns) if (!t.columns.has(id)) fail("Нет колонки " + c.table + "." + id,c.line);
+    const source = t?.columns ?? existingTables.get(c.table);
+    if (!source || (!t && c.kind !== "ref")) fail("Нет импортируемой таблицы " + c.table + ".",c.line);
+    for (const id of c.columns) if (!source.has(id)) fail("Нет колонки " + c.table + "." + id,c.line);
     if (c.kind === "default") {
       const col = t.columns.get(c.columns[0]);
       if (col.default !== undefined) fail("Повторный DEFAULT.",c.line);
@@ -269,15 +289,27 @@ function importSQL(doc, sql, dialect) {
       continue;
     }
     if (c.kind === "ref") {
-      refs.push("Ref: " + writeName(c.table) + "." + writeName(c.columns[0]) + " > " + writeName(c.target) + "." + writeName(c.field));
+      const target = tables.get(c.target)?.columns ?? existingTables.get(c.target);
+      for (const field of c.fields) if (!target?.has(field)) fail("Нет колонки " + c.target + "." + field + ".",c.line);
+      const from = { table:c.table, columns:c.columns }, to = { table:c.target, columns:c.fields };
+      const key = refKey({from,to});
+      if (referenceKeys.has(key)) fail("Такая ссылка уже есть. " + endpointLabel(from) + " → " + endpointLabel(to),c.line);
+      referenceKeys.add(key);
+      refs.push("Ref: " + endpointText(from) + " > " + endpointText(to));
       continue;
     }
-    if (c.kind === "unique" && c.columns.length !== 1) fail("Составной UNIQUE пока не поддерживается.",c.line);
+    if (c.kind === "unique" && c.columns.length > 1) {
+      addedKeys.push({table:c.table,index:{name:uniqueName(),columns:c.columns,unique:true},line:c.line});
+      continue;
+    }
     if (c.kind === "pk") {
       if (t.primary) fail("У таблицы уже есть первичный ключ.",c.line);
       const ordered = [...t.columns.keys()].filter(n => c.columns.includes(n));
-      if (JSON.stringify(ordered) !== JSON.stringify(c.columns)) fail("Порядок составного PK должен совпадать с порядком колонок.",c.line);
       t.primary = true;
+      if (JSON.stringify(ordered) !== JSON.stringify(c.columns)) {
+        addedKeys.push({table:c.table,index:{name:"",columns:c.columns,primary:true},line:c.line});
+        continue;
+      }
     }
     for (const id of c.columns) t.columns.get(id).attrs.add(c.kind);
   }
@@ -290,7 +322,7 @@ function importSQL(doc, sql, dialect) {
   }
   const note = text => "note: '" + text.replace(/['\\]/g,"\\$&") + "'";
   const blocks = [...tables.values()].map(t => {
-    const lines = ["Table " + writeName(t.name) + " {"];
+    const lines = ["Table " + writeTableName(t.name) + " {"];
     for (const col of t.columns.values()) {
       const attrs = [...col.attrs];
       if (col.default !== undefined) attrs.push("default: " + col.default);
@@ -307,7 +339,7 @@ function importSQL(doc, sql, dialect) {
   const parsed = parseNote(result);
   const byName = new Map(parsed.tables.map(t => [t.name,t]));
   const additions = new Map();
-  for (const item of indexes) {
+  for (const item of [...indexes,...addedKeys]) {
     let table = byName.get(item.table);
     if (!table && ms && item.table.startsWith("dbo.")) table = byName.get(item.table.slice(4));
     if (!table) fail("Нет таблицы " + item.table + ".",item.line);
@@ -322,4 +354,30 @@ function importSQL(doc, sql, dialect) {
   if (changes.length) parseNote(result);
   return result;
 }
-module.exports = { importSQL };
+function previewImport(doc, sql, dialect) {
+  const text = importSQL(doc,sql,dialect);
+  const next = parseNote(text);
+  const existing = new Map(doc.tables.map(table => [table.name,table]));
+  const tables = [], indexes = [];
+  for (const table of next.tables) {
+    if (!existing.has(table.name)) tables.push({ name:table.name, columns:table.columns.map(col => col.name) });
+    const old = new Set(existing.get(table.name)?.indexes.map(index => index.name));
+    for (const index of table.indexes) if (!old.has(index.name) && !index.primary) {
+      indexes.push({ table:table.name, name:index.name, columns:index.columns });
+    }
+  }
+  const oldRefs = new Map();
+  for (const ref of doc.validRefs) {
+    const key = refKey(ref);
+    oldRefs.set(key,(oldRefs.get(key) ?? 0)+1);
+  }
+  const references = [];
+  for (const ref of next.validRefs) {
+    const key = refKey(ref), count = oldRefs.get(key) ?? 0;
+    if (count) oldRefs.set(key,count-1);
+    else references.push(endpointLabel(ref.from) + " → " + endpointLabel(ref.to));
+  }
+  return { text,tables,indexes,references };
+}
+
+module.exports = { importSQL, previewImport };

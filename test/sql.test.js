@@ -125,15 +125,16 @@ test("table, schema and index identifiers use dialect-aware quoting independentl
   const original = parseNote(importSQL(base,ddl,"postgres"));
   for (const dialect of ["postgres","mssql"]) {
     const pg = dialect === "postgres";
-    const target = pg ? '"team-data"."OrderItems"' : '[team-data].OrderItems';
+    const target = pg ? '"team-data"."OrderItems"' : '[team-data].[OrderItems]';
+    const orders = pg ? "sales.orders" : "[sales].[orders]";
     const script = sqlExport(original,dialect);
-    assert.ok(script.includes("CREATE TABLE sales.orders ("));
-    assert.ok(script.includes("CREATE INDEX ix_orders ON sales.orders (id);"));
+    assert.ok(script.includes("CREATE TABLE " + orders + " ("));
+    assert.ok(script.includes("CREATE INDEX ix_orders ON " + orders + " (id);"));
     assert.ok(script.includes("CREATE TABLE " + target + " ("));
     assert.ok(script.includes("CREATE INDEX " + (pg ? '"select"' : "[select]") + " ON " + target));
-    assert.ok(script.includes("CREATE INDEX " + (pg ? '"ix.by-id"' : "[ix.by-id]") + " ON sales.orders"));
-    assert.ok(script.includes("CREATE INDEX " + (pg ? '"MixedCase"' : "MixedCase") + " ON sales.orders"));
-    assert.ok(script.includes("ALTER TABLE " + target + " ADD FOREIGN KEY (parent_id) REFERENCES sales.orders (id);"));
+    assert.ok(script.includes("CREATE INDEX " + (pg ? '"ix.by-id"' : "[ix.by-id]") + " ON " + orders));
+    assert.ok(script.includes("CREATE INDEX " + (pg ? '"MixedCase"' : "MixedCase") + " ON " + orders));
+    assert.ok(script.includes("ALTER TABLE " + target + " ADD FOREIGN KEY (parent_id) REFERENCES " + orders + " (id);"));
     const restored = parseNote(importSQL(base,script,dialect));
     const objects = doc => doc.tables.map(t => [t.name,t.note?.text,t.indexes.map(index => index.name)]);
     assert.deepEqual(objects(restored),objects(original));
