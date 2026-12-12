@@ -82,6 +82,8 @@ function planArrangement(doc, layout, current, sizes, refs) {
   const tables = [], notes = [];
   const source = new Map(doc.tables.map(table => [table.name,table]));
   const placements = [];
+  const fixed = new Map((layout.locked ?? []).filter(n=>current.has(n)).map(n=>
+    [n,{...current.get(n),...sizes.get(n)}]));
   const padding = 48;
   let x = padding;
   for (const layer of layers) {
@@ -90,6 +92,16 @@ function planArrangement(doc, layout, current, sizes, refs) {
       const before = current.get(name), size = sizes.get(name);
       const height = size?.height || HEAD + FOOT + Math.min(source.get(name).columns.length,layout.limits.columns)*ROW;
       const after = { x, y, width:size?.width || WIDTH, height };
+      if (fixed.has(name)) {
+        const box=fixed.get(name);
+        placements.push({before:box,after:box});
+        continue;
+      }
+      for (;;) {
+        const hit=[...fixed.values()].filter(box=>intersects(after,box));
+        if (!hit.length) break;
+        after.y=y=Math.max(...hit.map(box=>box.y+box.height))+ROW;
+      }
       placements.push({ before:{ ...before, width:after.width, height }, after });
       if (before.x !== x || before.y !== y) {
         tables.push({ name, x, y, color:before.color, dx:x-before.x, dy:y-before.y });

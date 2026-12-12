@@ -1,68 +1,46 @@
 "use strict";
 
-const { WIDTH, ROW, GRID, PALETTE, STICKY_COLOR, accentColor, cardOrder, positions, domainPalette } = require("./layout");
+const { WIDTH, ROW, GRID, PALETTE, STICKY_COLOR, cardOrder, positions, domainPalette } = require("./layout");
 const { highlight } = require("./highlight");
 const { planArrangement } = require("./auto-layout");
 
-const { endpointColumns, endpointLabel, wireFields, keyGroups, inferredReverse, relationViews, wireGeometry, wirePath } = require("./wires");
+const { endpointColumns, keyGroups, relationViews, wirePath } = require("./wires");
 const { uniqueColumns } = require("./schema");
-const { writeName, domainOf } = require("./names");
+const { selectionTools } = require("./selection");
+const { writeName, writeTableName, parseColumns, domainOf } = require("./names");
 const { primaryColumns, formatIndexColumns } = require("./indexes");
 
-function element(parent, tag, cls, text) {
-  const el = parent.ownerDocument.createElement(tag);
-  if (cls) el.className = cls;
-  if (text !== undefined) el.textContent = text;
-  parent.appendChild(el);
-  return el;
-}
-function button(parent, cls, text, title, action) {
-  const el = element(parent, "button", cls, text);
-  el.type = "button"; el.title = title; el.setAttribute("aria-label", title);
-  el.addEventListener("click", e => { e.stopPropagation(); action(e); });
-  return el;
-}
-function svg(parent, tag, attrs = {}) {
-  const el = parent.ownerDocument.createElementNS("http://www.w3.org/2000/svg", tag);
-  for (const [k,v] of Object.entries(attrs)) el.setAttribute(k, v);
-  parent.appendChild(el);
-  return el;
-}
-function setAccent(el, color) {
-  el.style.setProperty("--dbd-accent-light",color);
-  el.style.setProperty("--dbd-accent-dark",accentColor(color,true));
-  return el;
-}
-function fresh(base, names) {
-  if (!names.includes(base)) return base;
-  let n = 2;
-  while (names.includes(base + "_" + n)) n++;
-  return base + "_" + n;
-}
-function gesture(e, move, end, cancel = () => {}) {
-  const target = e.currentTarget;
-  const id = e.pointerId;
-  e.preventDefault();
-  target.setPointerCapture(id);
-  const onMove = ev => { if (ev.pointerId === id) move(ev); };
-  const stop = ev => {
-    if (ev.pointerId !== id) return;
-    target.removeEventListener("pointermove", onMove);
-    target.removeEventListener("pointerup", stop);
-    target.removeEventListener("lostpointercapture", stop);
-    if (ev.type === "pointerup") end(ev);
-    else cancel();
-  };
-  target.addEventListener("pointermove", onMove);
-  target.addEventListener("pointerup", stop);
-  target.addEventListener("lostpointercapture", stop);
-}
+const {element,button,svg,setAccent,fresh,gesture}=require("./canvas-dom");
+const {wireRenderer}=require("./wire-renderer");
+const {minimapView}=require("./minimap");
 function renderCanvas(root, options) {
-  const { doc, layout, onEdit:save, onOpen, onSource, onUndo, onRedo, onMenu, focus, scroll } = options;
+  let { doc, layout, onEdit:save, onOpen, onSource, onUndo, onRedo, onMenu, focus, scroll } = options;
   const preview = !save;
   const viewState = options.viewState ?? { lod: "full" };
-  let finishStickyText;
+
+  const active=layout.views.find(v=>v.name===viewState.view);
+  if (!active) { viewState.hideWires=false; viewState.view=null; }
+  if (active) {
+    const visible=n=>Object.hasOwn(active.tables,n);
+    const include=r=>visible(r.from.table)&&visible(r.to.table);
+    doc={...doc,tables:doc.tables.filter(t=>visible(t.name)),refs:doc.refs.filter(include),
+      validRefs:doc.validRefs.filter(include),diagnostics:doc.diagnostics.filter(i=>visible(i.table))};
+    layout={...layout,tables:active.tables};
+  }
+  const folded=viewState.folded ??= new Set(), closedIndexes=viewState.closedIndexes ??= new Set();
+  let reveal=focus?.column?focus.table:null, finishStickyText, frame, lodBtn;
+  const shortcuts=/Mac/.test(root.ownerDocument.defaultView.navigator.platform)?"⌘":"Ctrl+";
+  const preferences=preferences=>onEdit({kind:"layout",preferences});
   function onEdit(op, position, nextFocus) {
+    if (active && (op.kind==="addTable" || (op.kind==="batch" && op.steps.some(s=>s.kind==="append")))) {
+      viewState.view=null;
+    }
+    if (active && op.kind==="layout" && !op.preferences && (position && op.table || op.arrangement)) {
+      const tables={...active.tables};
+      for (const t of op.arrangement?.tables ?? [{name:op.table,...position}]) tables[t.name]={...tables[t.name],x:t.x,y:t.y,color:t.color??tables[t.name].color};
+      op={kind:"layout",preferences:{views:layout.views.map(v=>v===active?{...v,tables}:v)}};
+      position=undefined;
+    }
     save(op, position, nextFocus, finishStickyText?.());
   }
   const stickyMinHeight = 55;
@@ -75,7 +53,7 @@ function renderCanvas(root, options) {
   const problems = preview ? [] : doc.diagnostics;
   const byObject = new Map();
   const problemKey = (table,column) => JSON.stringify([table,column]);
-  for (const { table, column, level, message } of problems) {
+  for (const { table, column:first, columns, level, message } of problems) for (const column of columns ?? [first]) {
     const key = problemKey(table,column);
     if (!byObject.has(key)) byObject.set(key, { level, messages:[] });
     const entry = byObject.get(key);
@@ -108,15 +86,16 @@ function renderCanvas(root, options) {
   host.style.setProperty("--dbd-sticky-width", WIDTH + "px");
   host.style.setProperty("--dbd-sticky-height", stickyMinHeight + "px");
   host.tabIndex = 0;
+  host.classList.toggle("dbd-hide-null",!!viewState.hideNull);
   const bar = element(host, "div", "dbd-bar");
   const icon = element(bar, "span", "dbd-dbicon");
   icon.setAttribute("aria-hidden", "true");
-  element(bar, "strong", "dbd-filename", options.title);
+  element(bar, "strong", "dbd-filename", options.title+(active?" · "+active.name:""));
   let search, searchStatus, previousResult, nextResult, clearSearch;
   if (!preview) {
     const searchBox = element(bar, "div", "dbd-search-inline");
     search = element(searchBox, "input", "dbd-search-input");
-    search.type = "search"; search.placeholder = "Найти… (⌘F)";
+    search.type = "search"; search.placeholder = "Найти… ("+shortcuts+"F)";
     search.setAttribute("aria-label", "Найти таблицу или колонку");
     search.value = filter.query ?? "";
     search.oninput = () => { filter.query = search.value; filter.table = null; filter.domain = null; refreshHighlight(); };
@@ -144,7 +123,13 @@ function renderCanvas(root, options) {
     button(tail, "", "Открыть ↗", "Открыть редактор схемы", onOpen);
   }
   else {
-    button(tail, "dbd-source", "DBML", "Открыть исходный текст", onSource);
+    button(tail,"dbd-more","⋯","Инструменты схемы",e=>onMenu(e,[
+      ["Открыть DBML",onSource],["Словарь данных…",()=>options.report("md")],
+      ["Модели Go…",()=>options.report("go")],["Сравнение и миграция…",()=>options.report("diff",showDiff)],
+      ["Снять подсветку изменений",()=>showDiff(new Map())],
+      ["Вид холста…",displaySettings],["Представления…",()=>viewsMenu(e)],
+      ...group.choices()
+    ]));
     const properties = button(tail, "", "Свойства", "Свойства холста", () => {
       const change = finishStickyText?.();
       if (change) onEdit(change);
@@ -153,18 +138,33 @@ function renderCanvas(root, options) {
     button(tail, "", "SQL", "Импорт и экспорт SQL", e => onMenu(e, [
       ["Импорт SQL…", () => options.onSQL(true)], ["Экспорт SQL…", () => options.onSQL(false)]
     ]));
-    const undo = button(tail, "", "↶", "Отменить последнее изменение (⌘Z)", onUndo);
+    const undo = button(tail, "", "↶", "Отменить последнее изменение ("+shortcuts+"Z)", onUndo);
     undo.disabled = !options.canUndo;
-    const redo = button(tail, "", "↷", "Повторить отменённое изменение (⌘⇧Z)", onRedo);
+    const redo = button(tail, "", "↷", "Повторить отменённое изменение ("+shortcuts+(shortcuts==="⌘"?"⇧":"Shift+")+"Z)", onRedo);
     redo.disabled = !options.canRedo;
-    const newNote = button(tail, "", "+ Заметка", "Добавить заметку", () => {
+    dispose.move = next=>{
+      if (active || layout.wires.some(w=>w.via)) return false;
+      Object.assign(layout,next);
+      undo.disabled=false; redo.disabled=true;
+      arrangeCards();
+      return true;
+    };
+    const createNote = () => {
       const r = viewport.getBoundingClientRect();
       const center = local(r.left + r.width / 2, r.top + r.height / 2);
       addSticky({ x:center.x - WIDTH / 2, y:center.y - stickyMinHeight / 2 });
-    });
-    const newTable = button(tail, "dbd-primary", "+ Таблица", "Добавить таблицу", () => addTable(nextPosition()));
+    };
+    const newTable = button(tail, "dbd-primary", "+ Создать", "Добавить объект", e => onMenu(e,[
+      ["Таблица",()=>addTable(nextPosition())],["Заметка",createNote],
+      ["Enum…",()=>options.ask("Новое перечисление",[["name","Имя",""],["values","Значения через запятую",""]],({name,values})=>
+        onEdit({kind:"append",lines:["Enum "+writeTableName(name)+" {",...parseColumns(values).map(v=>"  "+writeName(v)),"}"]}))],
+      ["Таблица в домене…",()=>options.ask("Создать домен",[["domain","Имя домена",""],["name","Первая таблица",""]],({domain,name})=>{
+        writeName(domain); writeName(name);
+        onEdit({kind:"addTable",name:domain+"."+name},nextPosition());
+      })]
+    ]));
     // Keep the typed text and the toolbar click together in the same edit.
-    for (const control of [newNote, newTable, properties]) control.onpointerdown = e => {
+    for (const control of [newTable, properties]) control.onpointerdown = e => {
       if (finishStickyText && e.button === 0) e.preventDefault();
     };
   }
@@ -173,7 +173,62 @@ function renderCanvas(root, options) {
   const world = element(viewport, "div", "dbd-world");
   const wires = svg(world, "svg", { class: "dbd-wires", width: "1", height: "1", "aria-hidden": "true" });
   let zoomReadout, updateMinimapVp, drawMinimap, renderZones;
+  const group=selectionTools({doc,layout,viewState,options,host,world,cards,positions:()=>pos,local,gesture,element,onEdit,showPath});
+  function showPath({tables,refs}) {
+    filter.query=search.value=""; filter.domain=filter.table=null;
+    selection={active:true,cards:new Set(tables),full:new Set(tables),rows:new Map(),matches:[],wires:new Set(refs)};
+    showHighlight(); clearSearch.hidden=false; drawWires(); fit(tables);
+  }
+  function showDiff(colors,before) {
+    host.querySelector(".dbd-removed")?.remove();
+    for (const [n,c] of cards) c.dataset.diff=colors.get(n)??"";
+    const removed=before?.tables.filter(t=>colors.get(t.name)==="removed");
+    if (removed?.length) element(viewport,"aside","dbd-removed","Удалены · "+removed.map(t=>t.name).join(", "));
+  }
+  function displaySettings() {
+    options.ask("Вид холста",[
+      ["style","Маршрут связей",[[layout.style,"Текущий · "+layout.style],["curve","Кривые"],["straight","Прямые"],["orthogonal","Прямоугольные"],["rounded","Со скруглением"]]],
+      ["hideNull","Скрывать NULL и NOT NULL",!!viewState.hideNull],
+      ["labels","Подписывать внешние ключи",!!viewState.labels],
+      ["auto","Детализация по масштабу",!!viewState.auto],
+      ["levels","Пороги в процентах",viewState.levels?.join(", ")??"20, 45, 80"]
+    ],({style,levels,...settings})=>{
+      const values=levels.split(",").map(Number);
+      if (values.length!==3 || !values.every((v,i)=>v>0 && v<=250 && (!i || v>values[i-1]))) throw Error("Введите три возрастающих порога от 1 до 250.");
+      Object.assign(viewState,settings,{levels:values});
+      if (style!==layout.style) preferences({style}); else options.redraw();
+    });
+  }
+  function viewsMenu(e) {
+    const open=v=>{
+      viewState.view=v?.name; group.clear(); clearHighlight();
+      viewState.hideWires=!!v?.hideWires;
+      viewState.auto=false; viewState.lod=v?.lod??"full";
+      if (v) Object.assign(camera,v.camera);
+      else Object.assign(camera,viewState.home??{x:0,y:0,z:1});
+      options.redraw();
+    };
+    onMenu(e,[
+      ["Вся схема",()=>open(null),null,!active],
+      ...layout.views.map(v=>[v.name,()=>{if (!active) viewState.home={...camera}; open(v);},null,v===active]),
+      ["Сохранить представление…",()=>options.ask("Представление",[["name","Название",active?.name??""],
+        ["only","Только выделенные таблицы",!!group.names().length],["hideWires","Скрыть связи",!!viewState.hideWires]],({name,only,hideWires})=>{
+        if (!name || layout.views.some(v=>v.name===name && v!==active)) throw Error("Введите свободное название.");
+        const list=only?group.names():doc.tables.map(t=>t.name);
+        if (!list.length) throw Error("Выберите таблицы.");
+        const tables=Object.fromEntries(list.map(n=>[n,pos.get(n)]));
+        preferences({views:[...layout.views.filter(v=>v.name!==name),{name,tables,camera:{...camera},lod:viewState.lod,hideWires}]});
+      })],
+      ...(active?[["Удалить представление",()=>{viewState.view=null;viewState.hideWires=false;preferences({views:layout.views.filter(v=>v!==active)});}]]:[])
+    ]);
+  }
   function transform() {
+    if (viewState.auto && lodBtn) {
+      const [overview,keys,full]=viewState.levels, z=camera.z*100;
+      const mode=z<keys?"compact":z<full?"keys":"full";
+      host.classList.toggle("dbd-overview",z<overview && !reveal && !selection.active);
+      if (mode!==viewState.lod) { applyLod(mode); lodBtn.textContent=lodLabels[mode]; arrangeCards(); }
+    }
     world.style.transform = "translate(" + camera.x + "px," + camera.y + "px) scale(" + camera.z + ")";
     if (zoomReadout) zoomReadout.textContent = Math.round(camera.z * 100) + "%";
     updateMinimapVp?.();
@@ -189,14 +244,14 @@ function renderCanvas(root, options) {
     camera.y = y - r.top - p.y * camera.z;
     transform();
   }
-  function fit() {
+  function fit(subset) {
     if (!cards.size || !viewport.clientWidth || !viewport.clientHeight) return;
-    const bounds = [...cards].map(([key, card]) => {
+    const bounds = [...cards].filter(([key])=>!Array.isArray(subset)||subset.includes(key)).map(([key, card]) => {
       const p = pos.get(key);
       return { ...p, right: p.x + card.offsetWidth, bottom: p.y + card.offsetHeight };
     });
     for (const { settings } of relations) {
-      if (settings?.via) {
+      if (settings?.via && !Array.isArray(subset)) {
         const { x,y } = settings.via;
         bounds.push({ x, y, right:x, bottom:y });
       }
@@ -217,7 +272,7 @@ function renderCanvas(root, options) {
   function locateRow(table, column, right) {
     const row = rows.get(table).get(column), p = pos.get(table);
     const card = cards.get(table), list = row.parentElement;
-    if (host.dataset.dbdLod === "compact" || row.hidden) {
+    if (card.classList.contains("dbd-folded") || row.hidden) {
       return { x: p.x + (right ? card.offsetWidth : 0), y: p.y + Math.min(card.offsetHeight, 46) / 2 };
     }
     let y = row.offsetTop + ROW / 2;
@@ -230,6 +285,13 @@ function renderCanvas(root, options) {
     const card = cards.get(issue.table);
     if (!card) { onSource(); return; }
     const row = rows.get(issue.table)?.get(issue.column);
+    if (row && viewState.auto) {
+      reveal=issue.table;
+      host.classList.remove("dbd-overview");
+    }
+    if (row && (row.hidden || card.classList.contains("dbd-folded"))) {
+      reveal=issue.table; applyLod(viewState.lod); arrangeCards();
+    }
     if (row && row.parentElement !== card) {
       const list = row.parentElement;
       list.scrollTop = Math.max(0,row.offsetTop + ROW / 2 - list.clientHeight / 2);
@@ -262,11 +324,13 @@ function renderCanvas(root, options) {
     clearSearch.hidden = !selection.active && !search.value;
   }
   function refreshHighlight() {
+    host.classList.remove("dbd-overview");
     selection = highlight(doc,relations,filter);
     resultIndex = -1;
     showHighlight(); drawWires();
   }
   function clearHighlight() {
+    if (reveal) { reveal=null; applyLod(viewState.lod); arrangeCards(); }
     filter.query = ""; filter.table = null; filter.domain = null; search.value = "";
     refreshHighlight();
   }
@@ -277,115 +341,8 @@ function renderCanvas(root, options) {
     showHighlight();
     openProblem(selection.matches[resultIndex]);
   }
-  let hoverClear;
-  function clearWireHover() {
-    hoverClear?.();
-    hoverClear = null;
-  }
-  function drawWires() {
-    clearWireHover();
-    const draft = wires.querySelector(".dbd-draft");
-    wires.replaceChildren();
-    const wireEls = [];
-    for (const {ref, settings, child, parent, one} of relations) {
-      const source = pos.get(ref.from.table);
-      const target = pos.get(ref.to.table);
-      const from = { ...source, width:cards.get(ref.from.table).offsetWidth };
-      const to = { ...target, width:cards.get(ref.to.table).offsetWidth };
-      const wireColor = domains.get(domainOf(ref.from.table)) || source.color;
-      const line = setAccent(svg(wires, "path", { class:"dbd-wire" }), wireColor);
-      const arrow = one && layout.notation !== "crowsfoot" ? null : setAccent(svg(wires, "path", { class:"dbd-wire dbd-arrow" }), wireColor);
-      const hit = preview ? null : svg(wires, "path", { class:"dbd-hit" });
-      for (const path of [line,arrow]) if (path) {
-        path.dataset.emphasis = selection.active ? (selection.wires.has(ref) ? "strong" : "dim") : "";
-        wireEls.push(path);
-      }
-      function updatePath(via) {
-        const { path, tip } = wireGeometry(from, to, locate(ref.from, false).y, locate(ref.to, false).y,
-          via, one ? null : child === ref.from, layout.notation);
-        line.setAttribute("d", path);
-        hit?.setAttribute("d", path);
-        if (arrow) arrow.setAttribute("d", tip);
-      }
-      updatePath(settings?.via);
-      if (preview) continue;
-      const label = endpointLabel;
-      svg(hit,"title").textContent = (one ? "Один к одному" : "Один ко многим") + " · " + label(parent) + " → " +
-        label(child) + "\nПотяните линию, чтобы изменить изгиб" + (settings?.via ? "\nДвойной щелчок сбрасывает изгиб" : "");
-      hit.addEventListener("pointerenter", () => {
-        if (selection.active) return;
-        clearWireHover();
-        const touched = [];
-        for (const el of wireEls) {
-          el.dataset.hover = el === line || el === arrow ? "strong" : "dim";
-          touched.push(el);
-        }
-        for (const end of [ref.from, ref.to]) {
-          const card = cards.get(end.table);
-          if (card) { card.dataset.hover = "strong"; touched.push(card); }
-          for (const col of endpointColumns(end)) {
-            const r = rows.get(end.table)?.get(col);
-            if (r) { r.dataset.hover = "strong"; touched.push(r); }
-          }
-        }
-        hoverClear = () => { for (const el of touched) delete el.dataset.hover; };
-      });
-      hit.addEventListener("pointerleave", clearWireHover);
-      const field = wireFields(ref);
-      const mode = (props) => onEdit({ kind:"cardinality", ...field, offset:ref.opSpan[0], ...props });
-      let dragged = false;
-      hit.addEventListener("dblclick", e => {
-        if (!settings?.via) return;
-        e.preventDefault(); e.stopPropagation();
-        onEdit({ kind:"route", ...field, via:null });
-      });
-      hit.addEventListener("pointerdown", e => {
-        if (e.button !== 0) return;
-        e.stopPropagation();
-        dragged = false;
-        const startX = e.clientX, startY = e.clientY;
-        gesture(e, ev => {
-          if (!dragged && Math.hypot(ev.clientX-startX, ev.clientY-startY) < 4) return;
-          dragged = true;
-          updatePath(local(ev.clientX,ev.clientY));
-        }, ev => {
-          if (dragged) {
-            const p = local(ev.clientX,ev.clientY);
-            onEdit({ kind:"route", ...field, via:{ x:Math.round(p.x), y:Math.round(p.y) } });
-          }
-        }, () => updatePath(settings?.via));
-      });
-      const menu = e => {
-        e.preventDefault(); e.stopPropagation();
-        if (e.type === "click" && dragged) { dragged = false; return; }
-        const autoReverse = inferredReverse(ref, uniqueKeys, compoundKeys);
-        const choices = [
-          ["Определять по ключам", () => mode({one:false,reverse:autoReverse}), null, ref.op !== "-" && !settings?.many],
-          ["Задать один к одному (1:1)", () => mode({one:true,reverse:child === ref.to}), null, ref.op === "-"]
-        ];
-        const hasPK = end => {
-          const key = primary.get(end.table), columns = endpointColumns(end);
-          return key.length === columns.length && key.every(column => columns.includes(column));
-        };
-        const pkFrom = hasPK(ref.from), pkTo = hasPK(ref.to);
-        const candidates = pkFrom !== pkTo ? [pkFrom ? ref.to : ref.from] : [ref.from,ref.to];
-        for (const end of candidates) {
-          let side = "";
-          if (candidates.length > 1 && source.x !== target.x) {
-            side = (end === ref.from) === (source.x < target.x) ? "слева, " : "справа, ";
-          }
-          choices.push(["Один ко многим (1:N) · многие " + side + label(end),
-            () => mode({one:false,many:true,reverse:end === ref.to}), null, !!settings?.many && end === ref.from]);
-        }
-        if (settings?.via) choices.push(["Сбросить изгиб", () => onEdit({kind:"route", ...field, via:null})]);
-        choices.push(["Удалить связь " + label(ref.from) + " → " + label(ref.to), () => onEdit({kind:"unlink", ...field, offset:ref.opSpan[0]})]);
-        onMenu(e, choices);
-      };
-      hit.addEventListener("click", menu);
-      hit.addEventListener("contextmenu", menu);
-    }
-    if (draft) wires.appendChild(draft);
-  }
+  const dimensions=new Map();
+  const drawWires=wireRenderer({viewState,layout,cards,rows,dimensions,wires,relations,domains,preview,locate,onEdit,onMenu,local,uniqueKeys,compoundKeys,primary,positions:()=>pos,highlight:()=>selection});
   function nextPosition() {
     const p = { x: (40 - camera.x) / camera.z, y: (40 - camera.y) / camera.z };
     while ([...pos.values()].some(other => Math.abs(other.x - p.x) < 24 && Math.abs(other.y - p.y) < 24)) {
@@ -446,8 +403,8 @@ function renderCanvas(root, options) {
     const w = card.offsetWidth, h = card.offsetHeight, tol = 6;
     let bestDx = tol + 1, bestDy = tol + 1, nx = rx, ny = ry, gx = null, gy = null;
     for (const [otherKey, otherCard] of cards) {
-      if (otherKey === key) continue;
-      const op = pos.get(otherKey), ow = otherCard.offsetWidth, oh = otherCard.offsetHeight;
+      if (otherKey === key || group.selected.has(otherKey)) continue;
+      const op = pos.get(otherKey), {width:ow,height:oh}=dimensions.get(otherKey);
       for (const tx of [op.x, op.x + ow / 2, op.x + ow]) {
         for (const sx of [rx, rx + w / 2, rx + w]) {
           const d = Math.abs(tx - sx);
@@ -467,6 +424,9 @@ function renderCanvas(root, options) {
     handle.onpointerdown = e => {
       if (e.button !== 0 || e.target.closest("button,input,textarea")) return;
       e.stopPropagation();
+      if (group.locked.has(key)) return;
+      if (!group.selected.has(key)) group.clear();
+      const moving=new Map((group.selected.has(key)?group.movable():[key]).map(n=>[n,pos.get(n)]));
       const p = pos.get(key);
       const x = e.clientX, y = e.clientY;
       let guideX, guideY;
@@ -482,11 +442,16 @@ function renderCanvas(root, options) {
         } else { guideY?.remove(); guideY = null; }
       };
       const update = (nx, ny) => {
-        pos.set(key, { ...p, x: nx, y: ny });
-        card.style.left = nx + "px"; card.style.top = ny + "px";
-        renderZones?.();
-        drawMinimap?.();
-        if (target.table !== undefined) drawWires();
+        for (const [n,start] of moving) {
+          const next={...start,x:start.x+nx-p.x,y:start.y+ny-p.y};
+          pos.set(n,next);
+          const el=cards.get(n);
+          el.style.left=next.x+"px"; el.style.top=next.y+"px";
+        }
+        if (!frame) frame=requestAnimationFrame(()=>{
+          frame=null;
+          if (target.table!==undefined) drawWires(new Set(moving.keys()));
+        });
       };
       gesture(e, ev => {
         const s = snapCard(key, card, p.x + (ev.clientX - x) / camera.z, p.y + (ev.clientY - y) / camera.z, ev);
@@ -495,7 +460,10 @@ function renderCanvas(root, options) {
       }, () => {
         clearGuides();
         const next = pos.get(key);
-        if (next.x !== p.x || next.y !== p.y) onEdit({kind:"layout", ...target}, next);
+        if (next.x !== p.x || next.y !== p.y) {
+          if (moving.size>1) group.move([...moving.keys()].map(name=>({name,...pos.get(name),dx:next.x-p.x,dy:next.y-p.y})));
+          else onEdit({kind:"layout", ...target}, {x:next.x,y:next.y});
+        }
         else if (finishStickyText) host.focus({ preventScroll:true });
       }, () => { clearGuides(); update(p.x, p.y); });
     };
@@ -568,13 +536,21 @@ function renderCanvas(root, options) {
       }]);
       choices.push(...layerActions({ table:name }));
       choices.push(["Удалить таблицу", () => onEdit({ kind: "dropTable", table: name })]);
-      bindCardMenu(card, head, "dbd-menu", "Действия с таблицей " + name, () => choices);
+      card.addEventListener("pointerdown",e=>{if (e.button===0 && e.shiftKey) group.pick(name,e);},true);
+      card.addEventListener("click",e=>{if (e.shiftKey) {e.stopPropagation();e.preventDefault();}},true);
+      const fold=()=>{
+        if (folded.has(name)) folded.delete(name); else folded.add(name);
+        reveal=null; applyLod(viewState.lod); arrangeCards();
+      };
+      head.ondblclick=e=>{if (!e.target.closest("input,button")) fold();};
+      bindCardMenu(card, head, "dbd-menu", "Действия с таблицей " + name, () => [
+        [folded.has(name)?"Развернуть":"Свернуть",fold],...group.choices(name),...choices]);
       enableDrag(head, card, name, { table: name });
     }
     const columns = scrollList(card, "dbd-column-list", t.columns.length, layout.limits.columns, name, "Колонки");
     if (columns !== card) {
       card.classList.add("dbd-scroll-columns");
-      columns.addEventListener("scroll", drawWires);
+      columns.addEventListener("scroll", ()=>drawWires(new Set([name])));
     }
     for (const [colIdx, col] of t.columns.entries()) {
       const row = element(columns, "div", "dbd-row");
@@ -592,6 +568,12 @@ function renderCanvas(root, options) {
       if (fk) element(badges, "span", "dbd-key dbd-key-fk", "FK").title = "Внешний ключ";
       if (keys.includes("unique")) element(badges, "span", "dbd-key dbd-key-uq", "UQ").title = "UNIQUE — уникальное значение";
       if (keys.includes("increment")) element(badges, "span", "dbd-key dbd-key-ai", "AI").title = "Автоинкремент";
+      for (const badge of badges.children) {
+        const path={PK:"M7 4a3 3 0 1 1-6 0 3 3 0 1 1 6 0M6 6l5 5m-2-2 2-2",
+          FK:"M5 3l1-1a3 3 0 0 1 4 4L9 7M7 9l-1 1a3 3 0 0 1-4-4l1-1M4 8l4-4",
+          UQ:"M6 1l5 5-5 5-5-5z"}[badge.textContent];
+        if (path) svg(svg(badge,"svg",{viewBox:"0 0 12 12","aria-hidden":"true"}),"path",{d:path});
+      }
       let startTypeEdit;
       const columnLabel = editable(row, "dbd-col", col.name, "Имя колонки " + col.name,
         (next, tab) => onEdit({ kind: "renameColumn", ...field, name: next }, null, tab ? { table: name, column: next, field: "type" } : null),
@@ -643,6 +625,7 @@ function renderCanvas(root, options) {
         }
       }
       if (col.default !== undefined || col.note?.text) {
+        columnLabel.title=[columnLabel.title,col.note?.text,col.default===undefined?"":"DEFAULT "+col.default].filter(Boolean).join("\n");
         const meta = element(row, "div", "dbd-col-meta");
         if (col.default !== undefined) element(meta, "div", "dbd-default", "default: " + col.default);
         if (col.note?.text) element(meta, "div", "dbd-comment dbd-column-comment", col.note.text);
@@ -657,7 +640,20 @@ function renderCanvas(root, options) {
     if (!preview && t.columns.length) button(footer, "", "+ Индекс", "Добавить индекс в " + name, () => options.onIndex(t));
     if (t.indexes.length) {
       const section = element(card, "div", "dbd-indexes");
-      element(section, "strong", "dbd-index-heading", "Индексы");
+      if (preview) element(section,"strong","dbd-index-heading","Индексы");
+      else {
+        const toggle=button(section,"dbd-index-heading","","Свернуть или раскрыть индексы",()=>{
+          if (closedIndexes.has(name)) closedIndexes.delete(name); else closedIndexes.add(name);
+          refresh(); arrangeCards();
+        });
+        function refresh() {
+          const closed=closedIndexes.has(name);
+          toggle.textContent=(closed?"▸ ":"▾ ")+"Индексы · "+t.indexes.length;
+          toggle.setAttribute("aria-expanded",String(!closed));
+          section.classList.toggle("dbd-closed",closed);
+        }
+        refresh();
+      }
       const indexes = scrollList(section, "dbd-index-list", t.indexes.length, layout.limits.indexes, name, "Индексы");
       for (const index of t.indexes) {
         const row = element(indexes, "div", "dbd-index-row");
@@ -801,7 +797,7 @@ function renderCanvas(root, options) {
   for (const t of doc.tables) renderCard(t);
   for (const note of doc.notes) renderSticky(note);
   for (const enumDef of doc.enums ?? []) renderEnum(enumDef);
-  if (!preview) showHighlight();
+  if (!preview) { group.paint(); showHighlight(); }
   if (!preview) {
     const sidebar = element(workspace, "aside", "dbd-problem-sidebar");
     sidebar.setAttribute("aria-label","Проблемы схемы");
@@ -825,7 +821,7 @@ function renderCanvas(root, options) {
           const name = fresh("ix_" + issue.columns.join("_"), table.indexes.map(i => i.name));
           onEdit({ kind: "addIndex", table: issue.table, index: { name, columns: issue.columns, unique: false } });
         });
-      } else if (issue.code === "missing-primary-key") {
+      } else if (["missing-primary-key","missing-reference-key"].includes(issue.code)) {
         button(box, "dbd-problem-fix", "Задать PK", "Выбрать колонки первичного ключа", () => options.onPrimary(issue.table, onEdit));
       }
     }
@@ -861,8 +857,10 @@ function renderCanvas(root, options) {
     for (const table of doc.tables) {
       const rowMap = rows.get(table.name);
       if (!rowMap) continue;
+      const expanded=reveal===table.name;
+      cards.get(table.name).classList.toggle("dbd-folded",!expanded && (mode==="compact" || folded.has(table.name)));
       for (const row of rowMap.values()) {
-        row.hidden = mode === "keys" && row.dataset.hasKey !== "1";
+        row.hidden = !expanded && mode === "keys" && row.dataset.hasKey !== "1";
       }
     }
   }
@@ -877,6 +875,8 @@ function renderCanvas(root, options) {
       updateScrollFade(list);
     }
     const sizes = [...cards.values()].map(card => ({ width:card.offsetWidth, height:card.offsetHeight }));
+    let i=0;
+    for (const key of cards.keys()) dimensions.set(key,sizes[i++]);
     pos = positions(doc, layout, sizes);
     for (const [key, card] of cards) {
       const p = pos.get(key);
@@ -920,6 +920,7 @@ function renderCanvas(root, options) {
     legend.addEventListener("wheel", e => e.stopPropagation());
   }
   function dispose() {
+    if (frame) cancelAnimationFrame(frame);
     ro.disconnect();
     for (const { list, key } of scrollLists) scroll?.set(key, list.scrollTop);
   }
@@ -932,11 +933,11 @@ function renderCanvas(root, options) {
       if (!starts.has(table)) starts.set(table, {});
       starts.get(table)[cls === "dbd-column-list" ? "columns" : "indexes"] = start;
     }
-    return { doc, layout, host, starts, positions:pos };
+    return { doc, layout, host, starts, positions:pos, hideWires:viewState.hideWires };
   });
   if (!cards.size) element(viewport, "div", "dbd-empty", preview ? "Открыть пустую схему ↗" : "Дважды щёлкните по холсту, чтобы создать таблицу");
   viewport.oncontextmenu = e => {
-    if (e.target.closest(".dbd-card,.dbd-hit,.dbd-domain-legend,.dbd-minimap")) return;
+    if (e.target.closest(".dbd-card,.dbd-hit,.dbd-domain-legend,.dbd-minimap,.dbd-overview-map")) return;
     e.preventDefault(); e.stopPropagation();
     const p = local(e.clientX, e.clientY);
     const choices = preview ? [] : [["Добавить таблицу", () => addTable(p)], ["Добавить заметку", () => addSticky(p)]];
@@ -944,6 +945,7 @@ function renderCanvas(root, options) {
       const change = finishStickyText?.();
       if (change) onEdit(change);
     };
+    if (!preview) choices.push(...group.choices());
     choices.push(...["png","svg"].map(format => [
       "Экспортировать " + format.toUpperCase(), () => { flushSticky(); options.onSnapshot(format); }
     ]));
@@ -964,10 +966,12 @@ function renderCanvas(root, options) {
   };
   let spacePan = false;
   viewport.addEventListener("pointerdown", e => {
-    if (!spacePan && (![0,1].includes(e.button) || e.target.closest(".dbd-card,.dbd-hit,.dbd-domain-legend,.dbd-minimap"))) return;
+    if (!spacePan && (![0,1].includes(e.button) || e.target.closest(".dbd-card,.dbd-hit,.dbd-domain-legend,.dbd-minimap,.dbd-overview-map"))) return;
     if (spacePan && e.button !== 0) return;
     e.stopPropagation();
     host.focus();
+    if (e.shiftKey && !spacePan && e.button===0) return group.marquee(e);
+    if (!spacePan) group.clear();
     const x = e.clientX, y = e.clientY, cx = camera.x, cy = camera.y;
     gesture(e, ev => { camera.x = cx + ev.clientX - x; camera.y = cy + ev.clientY - y; transform(); }, () => {});
   }, true);
@@ -976,66 +980,18 @@ function renderCanvas(root, options) {
     if (e.shiftKey) { camera.x -= e.deltaY; transform(); }
     else zoom(camera.z * Math.exp(-e.deltaY * 0.002), e.clientX, e.clientY);
   }, { passive: false });
-  const minimap = element(viewport, "div", "dbd-minimap");
-  const miniSvg = svg(minimap, "svg", { class: "dbd-minimap-svg", viewBox: "0 0 152 100" });
-  let miniBounds = { x: 0, y: 0, scale: 1 };
-  let miniVpRect;
-  updateMinimapVp = () => {
-    if (!miniVpRect || !viewport.clientWidth || !viewport.clientHeight) return;
-    const vx = -camera.x / camera.z, vy = -camera.y / camera.z;
-    const vw = viewport.clientWidth / camera.z, vh = viewport.clientHeight / camera.z;
-    miniVpRect.setAttribute("x", String((vx - miniBounds.x) * miniBounds.scale));
-    miniVpRect.setAttribute("y", String((vy - miniBounds.y) * miniBounds.scale));
-    miniVpRect.setAttribute("width", String(Math.max(4, vw * miniBounds.scale)));
-    miniVpRect.setAttribute("height", String(Math.max(4, vh * miniBounds.scale)));
-  };
-  drawMinimap = () => {
-    minimap.hidden = !cards.size;
-    if (!cards.size) return;
-    const boxes = [...cards].map(([key, card]) => {
-      const p = pos.get(key);
-      return { key, p, w: card.offsetWidth, h: card.offsetHeight };
-    });
-    const minX = Math.min(...boxes.map(b => b.p.x)) - 40;
-    const minY = Math.min(...boxes.map(b => b.p.y)) - 40;
-    const maxX = Math.max(...boxes.map(b => b.p.x + b.w)) + 40;
-    const maxY = Math.max(...boxes.map(b => b.p.y + b.h)) + 40;
-    const scale = Math.min(152 / Math.max(1, maxX - minX), 100 / Math.max(1, maxY - minY));
-    miniBounds = { x: minX, y: minY, scale };
-    miniSvg.replaceChildren();
-    for (const { key, p, w, h } of boxes) {
-      const domainColor = typeof key === "string" ? domains.get(domainOf(key)) : null;
-      const fill = domainColor || p.color;
-      svg(miniSvg, "rect", {
-        x: (p.x - minX) * scale, y: (p.y - minY) * scale,
-        width: Math.max(2, w * scale), height: Math.max(2, h * scale),
-        rx: 1.5, fill, "fill-opacity": "0.65"
-      });
-    }
-    miniVpRect = svg(miniSvg, "rect", { class: "dbd-minimap-vp", rx: 1.5 });
-    updateMinimapVp();
-  };
-  const panFromMini = ev => {
-    const r = miniSvg.getBoundingClientRect();
-    const wx = miniBounds.x + (ev.clientX - r.left) / (r.width / 152) / miniBounds.scale;
-    const wy = miniBounds.y + (ev.clientY - r.top) / (r.height / 100) / miniBounds.scale;
-    camera.x = viewport.clientWidth / 2 - wx * camera.z;
-    camera.y = viewport.clientHeight / 2 - wy * camera.z;
-    transform();
-  };
-  minimap.addEventListener("pointerdown", e => {
-    if (e.button !== 0) return;
-    e.stopPropagation();
-    panFromMini(e);
-    gesture(e, panFromMini, () => {});
-  });
-  minimap.addEventListener("wheel", e => e.stopPropagation());
+  ({drawMinimap,updateMinimapVp}=minimapView({viewport,camera,cards,domains,transform,positions:()=>pos,dimensions}));
   ro.observe(viewport);
   drawMinimap();
   const tools = element(host, "div", "dbd-tools");
+  require("./domain-overview").domainOverview(viewport,doc,domains,names=>{
+    viewState.auto=false; host.classList.remove("dbd-overview");
+    applyLod("full"); lodBtn.textContent=lodLabels.full; arrangeCards(); fit(names);
+  });
   const lodLabels = { full: "Все поля", keys: "Ключи", compact: "Шапки" };
   const lodOrder = ["full", "keys", "compact"];
-  const lodBtn = button(tools, "", lodLabels[viewState.lod], "Уровень детализации таблиц", () => {
+  lodBtn = button(tools, "", lodLabels[viewState.lod], "Уровень детализации таблиц", () => {
+    viewState.auto=false; reveal=null; host.classList.remove("dbd-overview");
     const next = lodOrder[(lodOrder.indexOf(viewState.lod) + 1) % lodOrder.length];
     applyLod(next);
     lodBtn.textContent = lodLabels[next];
@@ -1054,7 +1010,10 @@ function renderCanvas(root, options) {
     if (change) onEdit(change);
     const sizes = new Map([...cards].map(([key,card]) => [key,{ width:card.offsetWidth, height:card.offsetHeight }]));
     const refs = relations.map(({ parent,child }) => ({ from:parent, to:child }));
-    options.onArrange(planArrangement(doc,layout,pos,sizes,refs));
+    const plan=planArrangement(doc,layout,pos,sizes,refs);
+    plan.tables=plan.tables.filter(t=>!group.locked.has(t.name));
+    if (active) group.move(plan.tables);
+    else options.onArrange(plan);
   });
   arrange.disabled = !doc.tables.length;
   arrange.onpointerdown = e => { if (finishStickyText && e.button === 0) e.preventDefault(); };
@@ -1066,7 +1025,13 @@ function renderCanvas(root, options) {
       e.preventDefault(); spacePan = true; viewport.classList.add("dbd-panning");
       return;
     }
+    if (e.key==="Escape") {group.clear(); clearHighlight(); return;}
     const mod = e.ctrlKey || e.metaKey;
+    if (mod && ((e.code==="KeyC" && group.names().length) || (e.code==="KeyV" && viewState.clip))) {
+      e.preventDefault(); e.stopPropagation();
+      if (e.code==="KeyC") group.copy(); else group.paste();
+      return;
+    }
     if (!mod) return;
     if (e.code === "KeyZ") {
       e.preventDefault(); e.stopPropagation();

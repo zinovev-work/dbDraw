@@ -12,7 +12,16 @@ async function readPair(vault, file) {
   return { text, raw };
 }
 function derive(before, op, position, cached) {
+  if (op.kind === "batch") {
+    return op.steps.reduce((state,step)=>derive(state,step,undefined,cached),before);
+  }
   const doc = cached?.text === before.text ? cached : parseNote(before.text);
+  if (op.kind === "append") {
+    const at = doc.block.close.start;
+    const text = doc.text.slice(0,at) + doc.eol + op.lines.join(doc.eol) + doc.eol + doc.text.slice(at);
+    parseNote(text);
+    return {text,raw:before.raw};
+  }
   const raw = layoutChange(before.raw, doc, op, position);
   const text = (op.kind === "layout" || op.kind === "route") ? before.text : applyEdit(doc, op);
   return { text, raw };
@@ -55,5 +64,16 @@ async function writePair(vault, file, before, after, ensureEditorClean = () => {
     throw error;
   }
 }
-module.exports = { layoutPath, readPair, derive, same, writePair };
+async function moveLayout(vault, old, path) {
+  if (!/\.md$/i.test(old) || !/\.md$/i.test(path) || old === path) return;
+  const side = vault.getAbstractFileByPath(layoutPath(old));
+  if (!side || side.extension !== "json") return;
+  const note=vault.getAbstractFileByPath(path);
+  if (note && !/^(?:`{3,}|~{3,})dbml\s*$/im.test(await vault.read(note))) return;
+  const next = layoutPath(path);
+  if (vault.getAbstractFileByPath(next)) throw Error("Раскладка уже существует. Сохранены оба файла: " + side.path + " и " + next);
+  decodeLayout(await vault.read(side));
+  if (side.path === layoutPath(old)) await vault.rename(side,next);
+}
+module.exports = { moveLayout, layoutPath, readPair, derive, same, writePair };
 

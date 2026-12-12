@@ -4,12 +4,13 @@ const { Plugin, ItemView, Modal, Notice, Menu, MarkdownRenderChild, MarkdownView
 const { parseNote } = require("./schema");
 const { decodeLayout, readLimits, domainsEnabled } = require("./layout");
 const { renderCanvas, element, button } = require("./canvas");
-const { layoutPath, readPair, derive, same, writePair } = require("./storage");
+const { moveLayout, layoutPath, readPair, derive, same, writePair } = require("./storage");
 const { formatIndex, parseIndexInput, validateIndex, primaryColumns } = require("./indexes");
 const { writeName, domainOf, assignDomain, parseColumns } = require("./names");
 const { SqlDialog } = require("./sql-dialog");
 const { snapshotData } = require("./snapshot-desktop");
 const { saveFile } = require("./save-file");
+const {ToolsDialog, report} = require("./tools-dialog");
 const VIEW = "dbdraw-editor";
 const DB_ICON = "dbdraw-monogram";
 const DOTS_KEY = "dbdraw-show-dots";
@@ -329,7 +330,7 @@ class Surface {
     const file = this.plugin.app.vault.getAbstractFileByPath(this.path);
     try {
       if (!(file instanceof TFile)) throw Error("Файл схемы не найден.");
-      const snap = await readPair(this.plugin.app.vault, file);
+      let snap = await readPair(this.plugin.app.vault, file);
       if (id !== this.revision) return;
       if (!force && !focus && this.snapshot && same(this.snapshot, snap)) return;
       if (this.history.length && !same(this.history.at(-1).after, snap)) {
@@ -398,6 +399,10 @@ class Surface {
             if (this.path === path && this.plugin.surfaces.has(this)) await this.refresh({noteId, field}, true);
           }, this);
         },
+        redraw: () => this.refresh(null,true),
+        notify: message => new Notice(message),
+        ask: (title,fields,run) => new ToolsDialog(this.plugin.app,title,fields,run).open(),
+        report: (kind,showDiff) => report(this.plugin.app,file,doc,kind,showDiff),
         onSQL: importing => {
           const path = file.path;
           new SqlDialog(this.plugin.app, doc, file, importing, text => {
@@ -431,6 +436,13 @@ class Surface {
           });
           menu.showAtMouseEvent(event);
         } });
+      this.moved = (before,after)=>{
+        if (!this.plugin.surfaces.has(this) || !same(before,snap) || !same(editBase,after) ||
+            !this.dispose.move?.(decodeLayout(after.raw))) return false;
+        snap=after;
+        this.snapshot=after;
+        return true;
+      };
       this.updateDots();
     } catch (err) {
       if (id !== this.revision) return;
@@ -491,16 +503,19 @@ class Surface {
     } catch (err) { new Notice(err.message); return before; }
     this.plugin.enqueue(async () => {
       if (this.path !== path) throw Error("Открыта другая схема.");
-      await this.saveEdit(before, after, focus);
+      const moved=op.kind==="layout" && !stickyText && !focus &&
+        ((position && position.color===undefined && op.table) || op.arrangement);
+      await this.saveEdit(before, after, focus, moved);
     }, this);
     return after;
   }
-  async saveEdit(before, after, focus) {
+  async saveEdit(before, after, focus, moved=false) {
     if (same(before, after)) return;
     await this.commit(before, after);
     this.history.push({ before, after });
     if (this.history.length > 64) this.history.shift();
     this.redoHistory = [];
+    if (moved && this.moved?.(before,after)) return;
     await this.refresh(focus, true);
   }
   undo() {
@@ -606,7 +621,12 @@ module.exports = class DbDraw extends Plugin {
     }
     this.registerEvent(this.app.vault.on("rename", (file, old) => {
       for (const s of this.surfaces) if (s.path === old) s.path = file.path;
-      this.changed(old); this.changed(file.path);
+      const path = file.path;
+      if (file instanceof TFile && /\.md$/i.test(old)) {
+        this.queue = this.queue.then(() => moveLayout(this.app.vault, old, path))
+          .catch(err => { new Notice(err.message); });
+      }
+      this.changed(old); this.changed(path);
     }));
     this.register(() => clearTimeout(this.timer));
   }

@@ -1,9 +1,10 @@
 {
   "name": "dbdraw",
-  "version": "0.1.22",
+  "version": "0.2.0",
   "private": true,
   "scripts": {
     "build": "node build.js",
+    "release": "npm test && npm run build && node --check main.js && python3 release.py",
     "test": "node --test test/*.test.js"
   }
 }

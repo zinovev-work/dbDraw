@@ -51,7 +51,19 @@ function decodeLayout(raw) {
   if (!["arrows", "crowsfoot"].includes(notation)) throw Error("Неверный стиль линий в файле раскладки.");
   const domainZones = data.domainZones ?? false;
   if (typeof domainZones !== "boolean") throw Error("Неверные настройки зон доменов.");
-  return { tables: readPositions(data.tables), notes: readPositions(data.notes ?? {}), enums: readPositions(data.enums ?? {}), stack,
+  const style = data.style ?? "curve";
+  if (!["curve","straight","orthogonal","rounded"].includes(style)) throw Error("Неизвестный маршрут связи.");
+  const locked = data.locked ?? [];
+  if (!Array.isArray(locked) || locked.some(n => typeof n !== "string")) throw Error("Проверьте закреплённые таблицы.");
+  const views = data.views ?? [];
+  if (!Array.isArray(views)) throw Error("Проверьте представления.");
+  for (const view of views) {
+    if (typeof view?.name !== "string" || !["full","compact","keys"].includes(view.lod) ||
+      ![view.camera?.x,view.camera?.y,view.camera?.z].every(Number.isFinite) || view.camera.z <= 0)
+      throw Error("Проверьте параметры представления.");
+    view.tables = readPositions(view.tables);
+  }
+  return { style, locked, views, tables: readPositions(data.tables), notes: readPositions(data.notes ?? {}), enums: readPositions(data.enums ?? {}), stack,
     wires:readWires(data.wires), limits:readLimits(data.limits), notation, domainZones,
     domainColoring:domainColoring && { enabled:domainColoring.enabled, mode:domainColoring.mode } };
 }
@@ -87,7 +99,9 @@ function layoutChange(raw, doc, op, position) {
   const key = (sticky ? "note:" : isEnum ? "enum:" : "table:") + name;
   let wires = editWires(groups.wires, op);
   const wiresChanged = wires !== groups.wires;
-  if (op.kind === "layout" && op.arrangement) {
+  if (op.kind === "layout" && op.preferences) {
+    Object.assign(groups, op.preferences);
+  } else if (op.kind === "layout" && op.arrangement) {
     const { tables, notes } = op.arrangement;
     if (!tables.length && !notes.length) return raw;
     for (const { name,x,y,color } of tables) groups.tables[name] = { x,y,color };
@@ -126,11 +140,21 @@ function layoutChange(raw, doc, op, position) {
     groups.stack = order;
   } else if (op.kind === "renameTable" && op.name !== op.table) {
     const old = layout[op.table];
-    if (!old && !groups.stack.includes(key) && !wiresChanged) return raw;
+    for (const view of groups.views) if (Object.hasOwn(view.tables,op.table)) {
+      view.tables[op.name] = view.tables[op.table];
+      delete view.tables[op.table];
+    }
+    groups.locked = groups.locked.map(n => n===op.table ? op.name : n);
+    if (!groups.views.length && !groups.locked.length && !old && !groups.stack.includes(key) && !wiresChanged) return raw;
     if (old) { delete layout[op.table]; layout[op.name] = old; }
     if (groups.stack.length) groups.stack = cardOrder(doc, groups.stack).map(k => k === key ? "table:" + op.name : k);
   } else if (op.kind === "dropTable" || op.kind === "dropSticky") {
-    if (!Object.hasOwn(layout, name) && !groups.stack.includes(key) && !wiresChanged) return raw;
+    const extra = !sticky && (groups.views.length || groups.locked.includes(name));
+    if (extra) {
+      for (const view of groups.views) delete view.tables[name];
+      groups.locked = groups.locked.filter(n=>n!==name);
+    }
+    if (!extra && !Object.hasOwn(layout, name) && !groups.stack.includes(key) && !wiresChanged) return raw;
     delete layout[name];
     groups.stack = groups.stack.filter(k => k !== key);
   } else {
@@ -145,6 +169,9 @@ function layoutChange(raw, doc, op, position) {
     }
   }
   const data = { version: 1, tables: groups.tables };
+  if (groups.style !== "curve") data.style = groups.style;
+  if (groups.locked.length) data.locked = groups.locked;
+  if (groups.views.length) data.views = groups.views;
   if (Object.keys(groups.notes).length) data.notes = groups.notes;
   if (Object.keys(groups.enums).length) data.enums = groups.enums;
   if (groups.stack.length) data.stack = groups.stack;

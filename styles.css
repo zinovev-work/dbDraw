@@ -276,8 +276,8 @@
 .dbd-enum-row { display: flex; align-items: baseline; gap: 8px; padding: 4px 12px; border-bottom: 1px solid var(--dbd-border); font-family: var(--font-monospace), monospace; font-size: 12px; }
 .dbd-enum-row:last-child { border-bottom: 0; }
 .dbd-type-enum { text-decoration: underline dashed color-mix(in srgb, var(--dbd-accent) 60%, transparent); text-underline-offset: 3px; }
-.dbd[data-dbd-lod="compact"] :is(.dbd-column-list, .dbd-row, .dbd-foot, .dbd-indexes) { display: none; }
-.dbd[data-dbd-lod="compact"] .dbd-head { border-bottom: 0; border-radius: 10px; }
+.dbd .dbd-folded :is(.dbd-column-list, .dbd-row, .dbd-foot, .dbd-indexes) { display: none; }
+.dbd .dbd-folded .dbd-head { border-bottom: 0; border-radius: 10px; }
 .dbd[data-dbd-lod="keys"] .dbd-indexes { display: none; }
 .dbd-minimap {
   position: absolute;
@@ -298,3 +298,47 @@
 .dbd-import-preview { padding: 8px 12px; border: 1px solid var(--background-modifier-border); border-radius: 6px; max-height: 24vh; overflow: auto; }
 .dbd-import-preview ul { margin: 4px 0; padding-inline-start: 18px; overflow-wrap: anywhere; }
 
+
+.dbd-editor { container-type: inline-size; }
+.dbd .dbd-row[hidden], .dbd .dbd-closed > :not(.dbd-index-heading),
+.dbd-hide-null :is(.dbd-required,.dbd-nullable) { display: none; }
+.dbd .dbd-index-heading { display: flex; justify-content: flex-start; height: 19px; padding: 0 3px; box-shadow: none; background: transparent; }
+.dbd-key svg { width: 10px; height: 10px; stroke: currentColor; fill: none; stroke-width: 1.5; vertical-align: -1px; margin-left: 3px; }
+.dbd-key-pk svg { color: var(--color-orange,#d97706); }
+.dbd-key-uq svg { color: var(--color-green,#2f9e44); }
+.dbd-key-fk svg { color: var(--dbd-accent); }
+.dbd-selected { box-shadow: 0 0 0 3px var(--interactive-accent), 0 6px 22px #0002; }
+.dbd-locked .dbd-grip { font-size: 0; }
+.dbd-locked .dbd-grip::after { content: "◆"; font-size: 11px; }
+.dbd-locked .dbd-head { cursor: default; }
+.dbd-marquee { position: absolute; z-index: 2147483646; pointer-events: none; border: 1px solid var(--interactive-accent); background: color-mix(in srgb,var(--interactive-accent) 13%,transparent); }
+.dbd-caption { font: 11px var(--font-monospace),monospace; fill: var(--dbd-text); stroke: var(--dbd-paper); stroke-width: 4px; paint-order: stroke; text-anchor: middle; pointer-events: none; }
+.dbd-caption[data-emphasis="dim"] { opacity: .2; }
+.dbd-table[data-diff="added"] { border: 2px solid var(--color-green,#31975e); }
+.dbd-table[data-diff="changed"] { border: 2px solid var(--color-yellow,#ca9721); }
+.dbd-removed { position: absolute; top: 12px; right: 12px; padding: 8px; max-width: 55%; background: var(--dbd-card); color: var(--text-error); }
+.dbd-summary { max-height: 180px; overflow: auto; white-space: pre-wrap; }
+.dbd-editor .dbd-tools { max-width: calc(100% - var(--dbd-problem-width) - 32px); flex-wrap: wrap; justify-content: center; }
+.dbd-editor .dbd-table { content-visibility: auto; contain-intrinsic-size: auto 290px auto 180px; }
+@container (max-width: 810px) {
+  .dbd-bar { flex-wrap: wrap; height: auto; padding: 7px 10px; gap: 5px; }
+  .dbd-search-inline { order: 3; flex: 1 0 100%; margin: 0; }
+  .dbd-actions { flex-wrap: wrap; max-width: 100%; }
+  .dbd .dbd-actions button { padding: 3px 6px; }
+  .dbd .dbd-search-input { flex: 1; width: 0; }
+  .dbd-minimap { display: none; }
+}
+@container (max-width: 540px) {
+  .dbd-dbicon,.dbd-filename { display: none; }
+  .dbd-actions { margin: 0; }
+  .dbd-tools button { font-size: 11px; padding: 2px 5px; }
+}
+@container (max-width: 620px) {
+  .dbd-problem-sidebar:has(.dbd-problem-list[hidden]) { position: absolute; top: 4px; right: 6px; background: transparent; border: none; padding: 0; }
+  .dbd-editor:has(.dbd-problem-list[hidden]) .dbd-tools { right: 10px; max-width: calc(100% - 20px); }
+  .dbd-workspace { position: relative; }
+}
+.dbd-overview-map { display:none; position:absolute; inset:0; background:var(--dbd-paper); color:var(--dbd-sub); }
+.dbd-overview .dbd-overview-map { display:block; }
+.dbd-overview-map svg { width:100%; height:100%; }
+.dbd-overview-map button { position:absolute; transform: translate(-50%,-50%); border:2px solid; border-radius:8px; background:var(--dbd-card); padding:8px 12px; }

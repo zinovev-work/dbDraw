@@ -161,17 +161,21 @@ function cyclicComponents({ outgoing, incoming }) {
 
 function relationViews(doc, layout, unique, groups = keyGroups(doc)) {
   const explicitUnique = new Set(doc.validRefs.filter(ref => ref.op === "-").map(ref => JSON.stringify([ref.from.table, groupKey(ref.from)])));
+  const lanes = new Map();
   return doc.validRefs.map(ref => {
     const settings = layout.wires.find(w => sameWire(w,ref));
     const reverse = ref.op !== "-" && !settings?.many && inferredReverse(ref,unique,groups);
     const child = reverse ? ref.to : ref.from, parent = reverse ? ref.from : ref.to;
     const childUnique = isUnique(child,unique,groups) || explicitUnique.has(JSON.stringify([child.table, groupKey(child)]));
     const one = ref.op === "-" || (!settings?.many && childUnique);
-    return { ref, settings, child, parent, one };
+    const pair = JSON.stringify([ref.from.table,ref.to.table].sort());
+    const lane = lanes.get(pair) ?? 0;
+    lanes.set(pair,lane+1);
+    return { ref, settings, child, parent, one, lane };
   });
 }
 
-function wireGeometry(from, to, fromY, toY, via, arrowAtStart, notation = "arrows") {
+function wireGeometry(from, to, fromY, toY, via, arrowAtStart, notation = "arrows", style = "curve", boxes, lane) {
   const stacked = from.x + from.width + 20 > to.x && to.x + to.width + 20 > from.x;
   const autoRight = stacked || from.x <= to.x;
   const side = (card, fallback) => {
@@ -181,7 +185,8 @@ function wireGeometry(from, to, fromY, toY, via, arrowAtStart, notation = "arrow
   const right = side(from, autoRight), destRight = side(to, stacked || !autoRight);
   const a = { x:from.x + (right ? from.width : 0), y:fromY };
   const b = { x:to.x + (destRight ? to.width : 0), y:toY };
-  const path = wirePath(a,b,right,destRight,via);
+  const path = via || style === "curve" ? wirePath(a,b,right,destRight,via)
+    : require("./routing").route(a,b,right,destRight,style,boxes,lane);
   if (notation === "crowsfoot") {
     const oneBar = (pt, outRight) => {
       const x = pt.x + (outRight ? 7 : -7);

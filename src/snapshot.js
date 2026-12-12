@@ -38,7 +38,7 @@ function buildSnapshot(doc, layout, style, view = {}) {
     background, card, border, text, muted, dark, font = FALLBACK_FONT, mono = FALLBACK_MONO,
     measure = (value, size) => [...value].length * size * 0.7
   } = style;
-  const relations = relationViews(doc, layout, uniqueColumns(doc));
+  const relations = view.hideWires ? [] : relationViews(doc, layout, uniqueColumns(doc));
   const domains = domainPalette(doc,layout);
   const foreign = new Set(relations.flatMap(({ child }) => endpointColumns(child).map(column => JSON.stringify([child.table,column]))));
   const label = (value,x,y,size,extra = "") =>
@@ -209,14 +209,15 @@ function buildSnapshot(doc, layout, style, view = {}) {
     include(item.x,item.y); include(item.x+item.width,item.y+item.height);
   }
   const paths = [];
-  for (const { ref, child, one, settings } of relations) {
+  const obstacles = [...cards.values()];
+  for (const { ref, child, one, settings, lane } of relations) {
     const from = cards.get("table:" + ref.from.table), to = cards.get("table:" + ref.to.table);
     const anchor = (card,end) => {
       const columns = endpointColumns(end);
       return card.y + columns.reduce((sum,column) => sum+card.endpoint(column),0)/columns.length;
     };
     const { path, tip } = wireGeometry(from,to,anchor(from,ref.from),anchor(to,ref.to),
-      settings?.via,one ? null : child === ref.from, layout.notation);
+      settings?.via,one ? null : child === ref.from, layout.notation, layout.style, obstacles, lane);
     const domainColor = domains.get(domainOf(ref.from.table));
     const wireColor = domainColor ? accentColor(domainColor, dark) : from.color;
     for (const d of tip ? [path,tip] : [path]) {

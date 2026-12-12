@@ -1,6 +1,6 @@
 "use strict";
 
-const { inspectReferences, tableGraph, cyclicComponents, endpointColumns, endpointLabel } = require("./wires");
+const { inspectReferences, tableGraph, cyclicComponents, endpointColumns, endpointLabel, endpointText, keyGroups } = require("./wires");
 const { indexPrefixes, primaryColumns } = require("./indexes");
 
 function validate(doc, references = inspectReferences(doc)) {
@@ -19,6 +19,17 @@ function validate(doc, references = inspectReferences(doc)) {
     issues.push({ level:"error", code:"broken-reference",
       ...(table !== undefined ? { table } : {}), ...(present ? { column:present.column } : {}),
       message:`Строка ${ref.line.n}. Битая ссылка Ref ${endpointLabel(ref.from)} → ${endpointLabel(ref.to)}. Не найден объект: ${details}.` });
+  }
+  const keys = keyGroups(doc);
+  const signature = end => JSON.stringify([...endpointColumns(end)].sort());
+  for (const {from,op} of references.valid) {
+    if (op === "-") keys.get(from.table).add(signature(from));
+  }
+  for (const {to,line} of references.valid) {
+    if (!keys.get(to.table).has(signature(to))) issues.push({
+      level:"error", code:"missing-reference-key", table:to.table, column:to.column, columns:endpointColumns(to),
+      message:"Строка " + line.n + ". Для внешнего ключа нужен PK или UNIQUE у " + endpointText(to) + "."
+    });
   }
   for (const group of cyclicComponents(tableGraph(doc.tables,references.valid))) {
     for (const table of group) issues.push({ level:"error", code:"cyclic-reference", table,
@@ -44,7 +55,7 @@ function validate(doc, references = inspectReferences(doc)) {
       const message = columns.length === 1
         ? `Внешний ключ «${table.name}.${columns[0]}» не является первой колонкой ни одного индекса.`
         : `Для внешнего ключа «${table.name}.(${columns.join(", ")})» нужен индекс с этими первыми колонками в том же порядке.`;
-      for (const column of present) issues.push({ level:"warn", code:"unindexed-foreign-key", table:table.name, column, columns, message });
+      if (present.length === columns.length) issues.push({ level:"warn", code:"unindexed-foreign-key", table:table.name, column:present[0], columns, message });
     }
   }
   return issues;

@@ -3,7 +3,8 @@ const { endpointColumns, endpointText } = require("./wires");
 const { primaryColumns, keyColumns } = require("./indexes");
 const { sqlIdentifier, quoteMssqlIdentifier } = require("./sql-identifiers");
 const { typeSQL } = require("./sql-types");
-function sqlExport(doc, dialect) {
+function sqlExport(doc, dialect, collect = () => {}) {
+  const emit = (kind,key,sql) => { collect(kind,key,sql); blocks.push(sql); };
   const errors = doc.diagnostics.filter(issue => issue.level === "error");
   if (errors.length) throw Error("Экспорт SQL заблокирован. Исправьте ошибки схемы.\n" +
     errors.map(issue => issue.message).join("\n"));
@@ -47,7 +48,7 @@ function sqlExport(doc, dialect) {
   const enumMap = new Map((doc.enums ?? []).map(e => [e.name, e]));
   if (!ms) {
     for (const e of enumMap.values()) {
-      blocks.push("CREATE TYPE " + tableSQL(e.name) + " AS ENUM (" + e.values.map(v => str(v.name)).join(", ") + ");");
+      emit("enum",[e.name],"CREATE TYPE " + tableSQL(e.name) + " AS ENUM (" + e.values.map(v => str(v.name)).join(", ") + ");");
     }
   }
   for (const table of doc.tables) {
@@ -89,6 +90,7 @@ function sqlExport(doc, dialect) {
       }
       if (keys.has("unique") || one) def += " UNIQUE";
       if (enumDef && ms) def += " CHECK (" + ident(col.name) + " IN (" + enumDef.values.map(v => str(v.name)).join(", ") + "))";
+      collect("column",[table.name,col.name],def.trim());
       defs.push(def);
       description(table.name, col.name, col.note?.text);
     }
@@ -96,7 +98,7 @@ function sqlExport(doc, dialect) {
     for (const columns of oneKeys.get(table.name)) {
       if (columns.length > 1) defs.push("  UNIQUE (" + columns.map(ident).join(", ") + ")");
     }
-    blocks.push("CREATE TABLE " + target + " (\n" + defs.join(",\n") + "\n);");
+    emit("table",[table.name],"CREATE TABLE " + target + " (\n" + defs.join(",\n") + "\n);");
   }
   // A foreign key can reference a unique index created here.
   const relationNames = new Set();
@@ -113,7 +115,7 @@ function sqlExport(doc, dialect) {
         if (relationNames.has(key)) throw Error("Имя таблицы или индекса уже занято в схеме PostgreSQL: " + index.name);
         relationNames.add(key);
       }
-      blocks.push("CREATE " + (index.unique ? "UNIQUE " : "") + "INDEX " + ident(index.name) + " ON " +
+      emit("index",[table.name,index.name],"CREATE " + (index.unique ? "UNIQUE " : "") + "INDEX " + ident(index.name) + " ON " +
         tableSQL(table.name) + " (" + index.columns.map(ident).join(", ") + ");");
     }
   }
@@ -127,7 +129,7 @@ function sqlExport(doc, dialect) {
       fromColumns = target.map(column => fromColumns[toColumns.indexOf(column)]);
       toColumns = target;
     }
-    blocks.push("ALTER TABLE " + tableSQL(from.table) + " ADD FOREIGN KEY (" + fromColumns.map(ident).join(", ") +
+    emit("ref",[from.table,fromColumns,to.table,toColumns],"ALTER TABLE " + tableSQL(from.table) + " ADD FOREIGN KEY (" + fromColumns.map(ident).join(", ") +
       ") REFERENCES " + tableSQL(to.table) + " (" + toColumns.map(ident).join(", ") + ");");
   }
   return blocks.concat(comments).join("\n\n") + "\n";

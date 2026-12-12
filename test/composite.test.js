@@ -94,7 +94,7 @@ test("setting an ordered primary key replaces column flags, and an index must co
   assert.match(next.text,/\(b, a\) \[pk\]/);
   assert.deepEqual(primaryColumns(parseNote(next.text).tables[0]),["b","a"]);
   const uncovered = parseNote(notes.replace('(tenant_id, "operation id", id)', '(tenant_id, id, "operation id")'));
-  assert.deepEqual(uncovered.diagnostics.filter(i => i.code === "unindexed-foreign-key").map(i => i.column),["tenant_id","operation id"]);
+  assert.deepEqual(uncovered.diagnostics.filter(i => i.code === "unindexed-foreign-key").map(i => i.columns),[["tenant_id","operation id"]]);
   const broken = parseNote(notes.replace("operations.(tenant_id, id)", "operations.(tenant_id, missing)"));
   assert.equal(broken.validRefs.length,0);
   assert.match(broken.diagnostics.find(i => i.code === "broken-reference").message,/missing/);
