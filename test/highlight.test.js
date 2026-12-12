@@ -42,3 +42,11 @@ test("table highlights incoming and outgoing connections only one hop away", () 
   assert.equal(end.wires.size,1);
   assert.ok(end.rows.get("crm.customers").has("id"));
 });
+
+test("domain filter highlights all tables in the domain and their connected wires", () => {
+  const dom = highlight(doc, relations, { domain: "sales" });
+  assert.equal(dom.active, true);
+  assert.deepEqual([...dom.cards], ["sales.orders"]);
+  assert.equal(dom.wires.size, 1);
+  assert.equal(dom.wires.has(doc.refs[0]), true);
+});

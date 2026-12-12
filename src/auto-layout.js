@@ -33,6 +33,8 @@ function tableLayers(tables, refs) {
     }
     cycles = cyclicComponents({ outgoing, incoming });
   }
+  const prevMap = new Map(tables.map(t => [t.name, new Set()]));
+  for (const [from, targets] of outgoing) for (const to of targets) prevMap.get(to).add(from);
   const ready = [...incoming.keys()].filter(name => !incoming.get(name).size);
   const depth = new Map(tables.map(t => [t.name,0]));
   const layers = [];
@@ -45,7 +47,21 @@ function tableLayers(tables, refs) {
       if (!incoming.get(to).size) ready.push(to);
     }
   }
-  return { layers:layers.map(layer => layer.sort()), cut };
+  const ordered = layers.map(layer => layer.sort());
+  const sortBy = (layerIdx, adj, refIdx) => {
+    const pos = new Map(ordered[refIdx].map((name, i) => [name, i]));
+    const score = name => {
+      const linked = [...adj.get(name)].filter(n => pos.has(n));
+      return linked.length ? linked.reduce((s, n) => s + pos.get(n), 0) / linked.length : Infinity;
+    };
+    const rank = new Map(ordered[layerIdx].map(name => [name, score(name)]));
+    ordered[layerIdx].sort((a, b) => rank.get(a) - rank.get(b) || (a < b ? -1 : a > b ? 1 : 0));
+  };
+  for (let pass = 0; pass < 3 && ordered.length > 1; pass++) {
+    for (let i = 1; i < ordered.length; i++) sortBy(i, prevMap, i - 1);
+    for (let i = ordered.length - 2; i >= 0; i--) sortBy(i, outgoing, i + 1);
+  }
+  return { layers: ordered, cut };
 }
 
 function intersects(a,b) {

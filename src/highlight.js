@@ -1,8 +1,9 @@
 "use strict";
 
 const { endpointColumns } = require("./wires");
+const { domainOf } = require("./names");
 
-function highlight(doc, relations, { query = "", table } = {}) {
+function highlight(doc, relations, { query = "", table, domain } = {}) {
   const search = query.trim().toLowerCase();
   const cards = new Set(), full = new Set(), rows = new Map(), wires = new Set(), matches = [];
   const mark = (name,column) => {
@@ -40,8 +41,17 @@ function highlight(doc, relations, { query = "", table } = {}) {
       wires.add(ref);
       for (const end of [ref.from,ref.to]) for (const column of endpointColumns(end)) mark(end.table,column);
     }
+  } else if (domain) {
+    for (const t of doc.tables) {
+      if (domainOf(t.name) === domain) {
+        cards.add(t.name); full.add(t.name);
+      }
+    }
+    for (const { ref } of relations) {
+      if (full.has(ref.from.table) || full.has(ref.to.table)) wires.add(ref);
+    }
   }
-  return { active:Boolean(search || table), cards, full, rows, wires, matches };
+  return { active:Boolean(search || table || domain), cards, full, rows, wires, matches };
 }
 
 module.exports = { highlight };

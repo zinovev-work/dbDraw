@@ -23,8 +23,19 @@ class SqlDialog extends Modal {
     const message = element(form, "div", "dbd-message");
     message.setAttribute("role","alert");
     const preview = importing ? element(form, "div", "dbd-import-preview") : null;
-    const submit = element(form, "button", "mod-cta", importing ? "Предпросмотр импорта" : "Сохранить SQL как…");
+    const actions = element(form, "div", "modal-button-container");
+    const submit = element(actions, "button", "mod-cta", importing ? "Предпросмотр импорта" : "Сохранить SQL как…");
     submit.type = "submit";
+    let copy;
+    if (!importing) {
+      copy = element(actions, "button", "", "Копировать SQL");
+      copy.type = "button";
+      copy.onclick = async () => {
+        if (!input.value) return;
+        await this.contentEl.ownerDocument.defaultView.navigator.clipboard.writeText(input.value);
+        new Notice("SQL скопирован в буфер обмена");
+      };
+    }
     let pending;
     let fileRead = 0;
     function clearPreview() {
@@ -70,8 +81,10 @@ class SqlDialog extends Modal {
         try {
           input.value = sqlExport(this.diagram,dialect.value);
           message.textContent = ""; submit.disabled = false;
+          if (copy) copy.disabled = false;
         } catch (error) {
           input.value = ""; message.textContent = error.message; submit.disabled = true;
+          if (copy) copy.disabled = true;
         }
       };
       dialect.onchange();

@@ -136,3 +136,27 @@ test("automatic layout spaces cards by their measured widths and starts the next
   manual.tables.orders = {x:-320,y:-45,color:"#335577"};
   assert.deepEqual(positions(doc,manual,sizes).get("orders"),manual.tables.orders);
 });
+
+test("increment, default editing, column reordering, Enum parsing and new layout options work", () => {
+  let text = wrap("Table t {\n  id int [pk]\n  status text // keep\n}\nEnum sales.order_status {\n  pending [note: 'new']\n  paid\n}\n");
+  const doc = parseNote(text);
+  assert.equal(doc.enums.length, 1);
+  assert.equal(doc.enums[0].name, "sales.order_status");
+  assert.deepEqual(doc.enums[0].values.map(v => v.name), ["pending", "paid"]);
+  text = edit(text, { kind: "toggle", table: "t", column: "id", key: "increment" });
+  assert.match(text, /id int \[pk, increment\]/);
+  text = edit(text, { kind: "setDefault", table: "t", column: "status", value: "'pending'" });
+  assert.match(text, /status text \[default: 'pending'\] \/\/ keep/);
+  text = edit(text, { kind: "setDefault", table: "t", column: "status", value: "" });
+  assert.match(text, /status text \/\/ keep/);
+  assert.throws(() => edit(text, { kind: "setDefault", table: "t", column: "status", value: "bad()" }), /DEFAULT/);
+  text = edit(text, { kind: "moveColumn", table: "t", column: "status", direction: -1 });
+  assert.deepEqual(parseNote(text).tables[0].columns.map(c => c.name), ["status", "id"]);
+
+  const state = derive({ text, raw: null }, { kind: "layout", notation: "crowsfoot", domainZones: true });
+  const layout = decodeLayout(state.raw);
+  assert.equal(layout.notation, "crowsfoot");
+  assert.equal(layout.domainZones, true);
+  const movedEnum = derive(state, { kind: "layout", enumName: "sales.order_status" }, { x: 120, y: 240, color: "#576dd1" });
+  assert.deepEqual(decodeLayout(movedEnum.raw).enums["sales.order_status"], { x: 120, y: 240, color: "#576dd1" });
+});

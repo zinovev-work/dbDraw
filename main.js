@@ -175,7 +175,7 @@ function relationViews(doc, layout, unique, groups = keyGroups(doc)) {
   });
 }
 
-function wireGeometry(from, to, fromY, toY, via, arrowAtStart) {
+function wireGeometry(from, to, fromY, toY, via, arrowAtStart, notation = "arrows") {
   const stacked = from.x + from.width + 20 > to.x && to.x + to.width + 20 > from.x;
   const autoRight = stacked || from.x <= to.x;
   const side = (card, fallback) => {
@@ -186,6 +186,20 @@ function wireGeometry(from, to, fromY, toY, via, arrowAtStart) {
   const a = { x:from.x + (right ? from.width : 0), y:fromY };
   const b = { x:to.x + (destRight ? to.width : 0), y:toY };
   const path = wirePath(a,b,right,destRight,via);
+  if (notation === "crowsfoot") {
+    const oneBar = (pt, outRight) => {
+      const x = pt.x + (outRight ? 7 : -7);
+      return `M ${x} ${pt.y - 5} L ${x} ${pt.y + 5}`;
+    };
+    const manyFoot = (pt, outRight) => {
+      const stem = pt.x + (outRight ? 10 : -10);
+      return `M ${stem} ${pt.y} L ${pt.x} ${pt.y - 5} M ${stem} ${pt.y} L ${pt.x} ${pt.y + 5} M ${stem} ${pt.y - 4} L ${stem} ${pt.y + 4}`;
+    };
+    if (arrowAtStart === null) return { path, tip: oneBar(a, right) + " " + oneBar(b, destRight) };
+    const manyEnd = arrowAtStart ? [a, right] : [b, destRight];
+    const oneEnd = arrowAtStart ? [b, destRight] : [a, right];
+    return { path, tip: manyFoot(...manyEnd) + " " + oneBar(...oneEnd) };
+  }
   if (arrowAtStart === null) return { path };
   const tip = arrowAtStart ? a : b;
   const tailX = tip.x + ((arrowAtStart ? right : destRight) ? 8 : -8);
@@ -242,7 +256,7 @@ function validate(doc, references = inspectReferences(doc)) {
       const message = columns.length === 1
         ? `Внешний ключ «${table.name}.${columns[0]}» не является первой колонкой ни одного индекса.`
         : `Для внешнего ключа «${table.name}.(${columns.join(", ")})» нужен индекс с этими первыми колонками в том же порядке.`;
-      for (const column of present) issues.push({ level:"warn", code:"unindexed-foreign-key", table:table.name,column,message });
+      for (const column of present) issues.push({ level:"warn", code:"unindexed-foreign-key", table:table.name, column, columns, message });
     }
   }
   return issues;
@@ -488,6 +502,8 @@ const { readIndex, validateIndex, keyColumns } = require("./indexes");
 const sqlType = '(?:"[^"\\r\\n]+"|[\\p{L}_][\\p{L}\\p{N}_.$]*(?:\\([\\d\\s,]+\\))?(?:\\[\\])*)';
 const rx = (source, flags = "") => new RegExp(source, "dui" + flags);
 const tableLine = rx("^\\s*Table\\s+(" + tableIdent + ")(?:\\s*\\[\\s*(pk)\\s*\\])?\\s*\\{\\s*$");
+const enumLine = rx("^\\s*Enum\\s+(" + tableIdent + ")\\s*\\{\\s*$");
+const enumValueLine = rx("^\\s*(" + ident + ")(?:\\s*\\[(.*)\\])?\\s*$");
 const colLine = rx("^(\\s*)(" + ident + ")\\s+(" + sqlType + ")(?:\\s*\\[(.*)\\])?\\s*$");
 const noteSetting = /^\s*note\s*:\s*('(?:\\.|[^'\\])*')\s*$/di;
 const endpoint = "(" + tableIdent + ")\\s*\\.\\s*(" + "(?:" + ident + "|\\(\\s*" + columnList + "\\s*\\)))";
@@ -580,13 +596,33 @@ function relation(left, op, right, line, opSpan, attr) {
 function parseNote(text) {
   const lines = linesOf(text);
   const block = blockOf(lines);
-  const tables = [], refs = [], notes = [];
-  let table;
+  const tables = [], refs = [], notes = [], enums = [];
+  let table, currentEnum;
   for (let i = block.open.n; i < block.close.n - 1; i++) {
     const line = lines[i];
     const code = stripComment(line.raw);
     if (!code.trim()) continue;
     const fail = msg => { throw new DiagramError(line.n, msg); };
+    if (currentEnum) {
+      if (code.trim() === "}") {
+        if (!currentEnum.values.length) fail("Добавьте хотя бы одно значение в Enum " + currentEnum.name + ".");
+        currentEnum.close = line;
+        currentEnum = null;
+        continue;
+      }
+      const ev = enumValueLine.exec(code);
+      if (!ev) fail("Ожидалось значение перечисления Enum.");
+      const valName = unquote(ev[1]);
+      if (currentEnum.values.some(v => v.name === valName)) fail("Повторное значение в Enum: " + valName);
+      let note;
+      if (ev[2] !== undefined) {
+        const mNote = noteSetting.exec(ev[2]);
+        if (!mNote) fail("В Enum поддерживается только параметр note.");
+        note = readNote(mNote, line.start + ev.indices[2][0]);
+      }
+      currentEnum.values.push({ name: valName, note, line });
+      continue;
+    }
     if (!table) {
       if (/^\s*Note\b/i.test(code)) {
         const sticky = readSticky(lines, i, block.close.n - 1, code, fail);
@@ -594,6 +630,14 @@ function parseNote(text) {
         if (notes.some(n => n.id === sticky.note.id)) fail("Повторный идентификатор заметки.");
         notes.push(sticky.note);
         i = sticky.index;
+        continue;
+      }
+      const em = enumLine.exec(code);
+      if (em) {
+        const name = readTableName(em[1]);
+        if (enums.some(e => e.name === name)) fail("Повторное имя Enum " + name);
+        currentEnum = { name, line, values: [] };
+        enums.push(currentEnum);
         continue;
       }
       const m = tableLine.exec(code);
@@ -671,6 +715,7 @@ function parseNote(text) {
         const match = /^default\s*:\s*('(?:\\.|[^'\\])*'|-?\d+(?:\.\d+)?|true|false|null|current_timestamp)$/i.exec(value);
         if (!match || col.default !== undefined) fail("Проверьте DEFAULT колонки.");
         col.default = match[1];
+        col.defaultAttr = attr;
       } else if (r) {
         refs.push(relation({ table: table.name, column: name }, r[1], point(r, 2, start), line, span(r, 1, start), attr));
       } else {
@@ -682,8 +727,9 @@ function parseNote(text) {
     }
     if (!col.attrs.length) fail("Проверьте список параметров колонки.");
   }
+  if (currentEnum) throw new DiagramError(currentEnum.line.n, "Закройте Enum " + currentEnum.name + " символом }.");
   if (table) throw new DiagramError(table.line.n, "Закройте таблицу " + table.name + " символом }.");
-  const doc = { text, block, tables, refs, notes, eol: text.slice(block.open.start, block.open.end).endsWith("\r\n") ? "\r\n" : "\n" };
+  const doc = { text, block, tables, refs, notes, enums, eol: text.slice(block.open.start, block.open.end).endsWith("\r\n") ? "\r\n" : "\n" };
   const references = inspectReferences(doc);
   doc.validRefs = references.valid;
   doc.diagnostics = validate(doc,references);
@@ -722,7 +768,7 @@ function applyEdit(doc, op) {
   const table = tables.find(t => t.name === op.table);
   const col = table?.columns.find(c => c.name === op.column);
   if (op.kind !== "addTable" && !table) throw Error("Таблица была изменена.");
-  if ((op.column !== undefined || ["renameColumn", "setType", "toggle", "dropColumn", "link"].includes(op.kind)) && !col) {
+  if ((op.column !== undefined || ["renameColumn", "setType", "toggle", "setDefault", "moveColumn", "dropColumn", "link"].includes(op.kind)) && !col) {
     throw Error("Колонка была изменена.");
   }
   const encode = (name, range) => writeName(name, text[range[0]] === '"');
@@ -842,13 +888,36 @@ function applyEdit(doc, op) {
     case "setType":
       put(col.typeSpan, validType(op.type));
       break;
+    case "moveColumn": {
+      const idx = table.columns.indexOf(col);
+      const nextIdx = idx + (op.direction > 0 ? 1 : -1);
+      if (nextIdx < 0 || nextIdx >= table.columns.length) break;
+      const other = table.columns[nextIdx];
+      put([col.line.start, col.line.end], text.slice(other.line.start, other.line.end));
+      put([other.line.start, other.line.end], text.slice(col.line.start, col.line.end));
+      break;
+    }
     case "toggle": {
-      if (!["pk", "not null", "unique"].includes(op.key)) throw Error("Неизвестное ограничение.");
+      if (!["pk", "not null", "unique", "increment"].includes(op.key)) throw Error("Неизвестное ограничение.");
       const existing = col.attrs.find(a => a.key === op.key);
       const nullable = col.attrs.find(a => a.key === "null");
       if (existing) removeAttr(col, existing);
       else if (nullable && op.key === "not null") put(nullable.range, "not null");
       else addAttr(col, op.key);
+      break;
+    }
+    case "setDefault": {
+      const value = op.value.trim();
+      if (!value) {
+        if (col.defaultAttr) removeAttr(col, col.defaultAttr);
+        break;
+      }
+      if (!/^('(?:\\.|[^'\\])*'|-?\d+(?:\.\d+)?|true|false|null|current_timestamp)$/i.test(value)) {
+        throw Error("Проверьте DEFAULT. Допустимы: 'текст', число, true, false, null или current_timestamp.");
+      }
+      const next = "default: " + value;
+      if (col.defaultAttr) put(col.defaultAttr.range, next);
+      else addAttr(col, next);
       break;
     }
     case "link": {
@@ -939,7 +1008,7 @@ const DARK_PALETTE = ["#8a99ce", "#679d90", "#bf9677", "#ae90bf", "#c38b98", "#8
 const darkAccents = new Map(PALETTE.map((color, i) => [color, DARK_PALETTE[i]]));
 darkAccents.set(STICKY_COLOR, "#b6a260");
 const accentColor = (color, dark) => dark ? darkAccents.get(color.toLowerCase()) ?? color : color;
-const WIDTH = 272, HEAD = 46, ROW = 32, FOOT = 33;
+const WIDTH = 272, HEAD = 46, ROW = 32, FOOT = 33, GRID = 16;
 const DEFAULT_LIMITS = { columns: 10, indexes: 5 };
 function domainsEnabled(doc, layout) {
   return layout.domainColoring?.enabled ?? doc.tables.some(table => domainOf(table.name) !== "");
@@ -977,35 +1046,44 @@ function decodeLayout(raw) {
   if (domainColoring !== undefined && (domainColoring?.mode !== "domain" || typeof domainColoring.enabled !== "boolean")) {
     throw Error("Неверные настройки раскраски по домену.");
   }
-  return { tables: readPositions(data.tables), notes: readPositions(data.notes ?? {}), stack,
-    wires:readWires(data.wires), limits:readLimits(data.limits),
+  const notation = data.notation ?? "arrows";
+  if (!["arrows", "crowsfoot"].includes(notation)) throw Error("Неверный стиль линий в файле раскладки.");
+  const domainZones = data.domainZones ?? false;
+  if (typeof domainZones !== "boolean") throw Error("Неверные настройки зон доменов.");
+  return { tables: readPositions(data.tables), notes: readPositions(data.notes ?? {}), enums: readPositions(data.enums ?? {}), stack,
+    wires:readWires(data.wires), limits:readLimits(data.limits), notation, domainZones,
     domainColoring:domainColoring && { enabled:domainColoring.enabled, mode:domainColoring.mode } };
 }
 // Back to front. Objects added in the Markdown source appear above the saved cards.
 function cardOrder(doc, stack) {
-  const remaining = new Set([...doc.tables.map(t => "table:" + t.name), ...doc.notes.map(n => "note:" + n.id)]);
+  const remaining = new Set([
+    ...doc.tables.map(t => "table:" + t.name),
+    ...(doc.enums ?? []).map(e => "enum:" + e.name),
+    ...doc.notes.map(n => "note:" + n.id)
+  ]);
   return [...stack.filter(key => remaining.delete(key)), ...remaining];
 }
 function positions(doc, manual, sizes) {
   const map = new Map();
   let x = 48, y = 48, maxHeight = 0;
-  for (const [i, item] of [...doc.tables, ...doc.notes].entries()) {
+  for (const [i, item] of [...doc.tables, ...doc.notes, ...(doc.enums ?? [])].entries()) {
     const sticky = item.id !== undefined;
-    const key = sticky ? item : item.name;
+    const isEnum = !sticky && item.values !== undefined;
+    const key = sticky || isEnum ? item : item.name;
     if (i && i % 3 === 0) { x = 48; y += maxHeight + 70; maxHeight = 0; }
-    const height = sizes?.[i]?.height ?? (sticky ? 100 : HEAD + FOOT + item.columns.length * ROW);
+    const height = sizes?.[i]?.height ?? (sticky ? 100 : isEnum ? HEAD + item.values.length * 24 + 12 : HEAD + FOOT + item.columns.length * ROW);
     maxHeight = Math.max(maxHeight, height);
-    const saved = sticky ? manual.notes[item.id] : manual.tables[item.name];
+    const saved = sticky ? manual.notes[item.id] : isEnum ? manual.enums?.[item.name] : manual.tables[item.name];
     map.set(key, saved || { x, y, color: sticky ? STICKY_COLOR : PALETTE[i % PALETTE.length] });
     x += (sizes?.[i]?.width || WIDTH) + 105;
   }
   return map;
 }
 function layoutChange(raw, doc, op, position) {
-  const groups = decodeLayout(raw), sticky = op.noteId !== undefined;
-  const layout = sticky ? groups.notes : groups.tables;
-  const name = op.noteId ?? (op.kind === "addTable" ? op.name : op.table);
-  const key = (sticky ? "note:" : "table:") + name;
+  const groups = decodeLayout(raw), sticky = op.noteId !== undefined, isEnum = op.enumName !== undefined;
+  const layout = sticky ? groups.notes : isEnum ? groups.enums : groups.tables;
+  const name = op.noteId ?? op.enumName ?? (op.kind === "addTable" ? op.name : op.table);
+  const key = (sticky ? "note:" : isEnum ? "enum:" : "table:") + name;
   let wires = editWires(groups.wires, op);
   const wiresChanged = wires !== groups.wires;
   if (op.kind === "layout" && op.arrangement) {
@@ -1022,12 +1100,19 @@ function layoutChange(raw, doc, op, position) {
       const dy = ((from?.dy ?? 0) + (to?.dy ?? 0))/2;
       return { ...wire, via:{ x:wire.via.x+dx, y:wire.via.y+dy } };
     });
-  } else if (op.kind === "layout" && (op.limits || op.domainColoring !== undefined)) {
+  } else if (op.kind === "layout" && (op.limits || op.domainColoring !== undefined || op.notation !== undefined || op.domainZones !== undefined)) {
     const limits = op.limits ? readLimits(op.limits) : groups.limits;
+    const notation = op.notation ?? groups.notation;
+    const domainZones = op.domainZones ?? groups.domainZones;
+    if (!["arrows", "crowsfoot"].includes(notation)) throw Error("Неверный стиль линий.");
     const sameLimits = limits.columns === groups.limits.columns && limits.indexes === groups.limits.indexes;
     const sameColoring = op.domainColoring === undefined || op.domainColoring === groups.domainColoring?.enabled;
-    if (sameLimits && sameColoring) return raw;
+    const sameNotation = notation === groups.notation;
+    const sameZones = domainZones === groups.domainZones;
+    if (sameLimits && sameColoring && sameNotation && sameZones) return raw;
     groups.limits = limits;
+    groups.notation = notation;
+    groups.domainZones = domainZones;
     if (!sameColoring) groups.domainColoring = { enabled:op.domainColoring, mode:"domain" };
   } else if (op.kind === "layout" && op.layer) {
     const order = cardOrder(doc, groups.stack);
@@ -1060,13 +1145,16 @@ function layoutChange(raw, doc, op, position) {
   }
   const data = { version: 1, tables: groups.tables };
   if (Object.keys(groups.notes).length) data.notes = groups.notes;
+  if (Object.keys(groups.enums).length) data.enums = groups.enums;
   if (groups.stack.length) data.stack = groups.stack;
   if (wires.length) data.wires = wires;
   if (groups.limits.columns !== DEFAULT_LIMITS.columns || groups.limits.indexes !== DEFAULT_LIMITS.indexes) data.limits = groups.limits;
+  if (groups.notation !== "arrows") data.notation = groups.notation;
+  if (groups.domainZones) data.domainZones = true;
   if (groups.domainColoring !== undefined) data.domainColoring = groups.domainColoring;
   return JSON.stringify(data, null, 2) + "\n";
 }
-module.exports = { WIDTH, HEAD, ROW, FOOT, PALETTE, STICKY_COLOR, accentColor, domainsEnabled, domainPalette, readLimits, decodeLayout, cardOrder, positions, layoutChange };
+module.exports = { WIDTH, HEAD, ROW, FOOT, GRID, PALETTE, STICKY_COLOR, accentColor, domainsEnabled, domainPalette, readLimits, decodeLayout, cardOrder, positions, layoutChange };
 
 
 };
@@ -1106,6 +1194,8 @@ function tableLayers(tables, refs) {
     }
     cycles = cyclicComponents({ outgoing, incoming });
   }
+  const prevMap = new Map(tables.map(t => [t.name, new Set()]));
+  for (const [from, targets] of outgoing) for (const to of targets) prevMap.get(to).add(from);
   const ready = [...incoming.keys()].filter(name => !incoming.get(name).size);
   const depth = new Map(tables.map(t => [t.name,0]));
   const layers = [];
@@ -1118,7 +1208,21 @@ function tableLayers(tables, refs) {
       if (!incoming.get(to).size) ready.push(to);
     }
   }
-  return { layers:layers.map(layer => layer.sort()), cut };
+  const ordered = layers.map(layer => layer.sort());
+  const sortBy = (layerIdx, adj, refIdx) => {
+    const pos = new Map(ordered[refIdx].map((name, i) => [name, i]));
+    const score = name => {
+      const linked = [...adj.get(name)].filter(n => pos.has(n));
+      return linked.length ? linked.reduce((s, n) => s + pos.get(n), 0) / linked.length : Infinity;
+    };
+    const rank = new Map(ordered[layerIdx].map(name => [name, score(name)]));
+    ordered[layerIdx].sort((a, b) => rank.get(a) - rank.get(b) || (a < b ? -1 : a > b ? 1 : 0));
+  };
+  for (let pass = 0; pass < 3 && ordered.length > 1; pass++) {
+    for (let i = 1; i < ordered.length; i++) sortBy(i, prevMap, i - 1);
+    for (let i = ordered.length - 2; i >= 0; i--) sortBy(i, outgoing, i + 1);
+  }
+  return { layers: ordered, cut };
 }
 
 function intersects(a,b) {
@@ -1193,8 +1297,9 @@ dbdrawModules["./highlight"] = (module, require) => {
 "use strict";
 
 const { endpointColumns } = require("./wires");
+const { domainOf } = require("./names");
 
-function highlight(doc, relations, { query = "", table } = {}) {
+function highlight(doc, relations, { query = "", table, domain } = {}) {
   const search = query.trim().toLowerCase();
   const cards = new Set(), full = new Set(), rows = new Map(), wires = new Set(), matches = [];
   const mark = (name,column) => {
@@ -1232,8 +1337,17 @@ function highlight(doc, relations, { query = "", table } = {}) {
       wires.add(ref);
       for (const end of [ref.from,ref.to]) for (const column of endpointColumns(end)) mark(end.table,column);
     }
+  } else if (domain) {
+    for (const t of doc.tables) {
+      if (domainOf(t.name) === domain) {
+        cards.add(t.name); full.add(t.name);
+      }
+    }
+    for (const { ref } of relations) {
+      if (full.has(ref.from.table) || full.has(ref.to.table)) wires.add(ref);
+    }
   }
-  return { active:Boolean(search || table), cards, full, rows, wires, matches };
+  return { active:Boolean(search || table || domain), cards, full, rows, wires, matches };
 }
 
 module.exports = { highlight };
@@ -1304,7 +1418,7 @@ module.exports = { layoutPath, readPair, derive, same, writePair };
 dbdrawModules["./canvas"] = (module, require) => {
 "use strict";
 
-const { WIDTH, ROW, PALETTE, STICKY_COLOR, accentColor, cardOrder, positions, domainPalette } = require("./layout");
+const { WIDTH, ROW, GRID, PALETTE, STICKY_COLOR, accentColor, cardOrder, positions, domainPalette } = require("./layout");
 const { highlight } = require("./highlight");
 const { planArrangement } = require("./auto-layout");
 
@@ -1362,8 +1476,9 @@ function gesture(e, move, end, cancel = () => {}) {
   target.addEventListener("lostpointercapture", stop);
 }
 function renderCanvas(root, options) {
-  const { doc, layout, onEdit:save, onOpen, onSource, onUndo, onMenu, focus, scroll } = options;
+  const { doc, layout, onEdit:save, onOpen, onSource, onUndo, onRedo, onMenu, focus, scroll } = options;
   const preview = !save;
+  const viewState = options.viewState ?? { lod: "full" };
   let finishStickyText;
   function onEdit(op, position, nextFocus) {
     save(op, position, nextFocus, finishStickyText?.());
@@ -1374,6 +1489,7 @@ function renderCanvas(root, options) {
   const cards = new Map(), rows = new Map();
   const scrollLists = [];
   const domains = domainPalette(doc,layout);
+  const enumMap = new Map((doc.enums ?? []).map(e => [e.name, e]));
   const problems = preview ? [] : doc.diagnostics;
   const byObject = new Map();
   const problemKey = (table,column) => JSON.stringify([table,column]);
@@ -1396,8 +1512,11 @@ function renderCanvas(root, options) {
   const relations = relationViews(doc, layout, uniqueKeys, compoundKeys);
   const foreign = new Set(relations.flatMap(({ child }) =>
     endpointColumns(child).map(column => problemKey(child.table,column))));
+  const relColumns = new Set(relations.flatMap(({ ref }) =>
+    [ref.from, ref.to].flatMap(end => endpointColumns(end).map(column => problemKey(end.table, column)))));
   const filter = options.filter ?? {};
   if (filter.table && !primary.has(filter.table)) filter.table = null;
+  if (filter.domain && !domains.has(filter.domain)) filter.domain = null;
   let selection = highlight(doc,relations,preview ? {} : filter);
   let resultIndex = -1;
   const camera = options.camera || { x: 0, y: 0, z: 1 };
@@ -1411,8 +1530,37 @@ function renderCanvas(root, options) {
   const icon = element(bar, "span", "dbd-dbicon");
   icon.setAttribute("aria-hidden", "true");
   element(bar, "strong", "dbd-filename", options.title);
+  let search, searchStatus, previousResult, nextResult, clearSearch;
+  if (!preview) {
+    const searchBox = element(bar, "div", "dbd-search-inline");
+    search = element(searchBox, "input", "dbd-search-input");
+    search.type = "search"; search.placeholder = "Найти… (⌘F)";
+    search.setAttribute("aria-label", "Найти таблицу или колонку");
+    search.value = filter.query ?? "";
+    search.oninput = () => { filter.query = search.value; filter.table = null; filter.domain = null; refreshHighlight(); };
+    search.onkeydown = e => {
+      if (e.isComposing) return;
+      if (e.key === "Enter" || e.key === "Escape") {
+        e.preventDefault(); e.stopPropagation();
+        if (e.key === "Escape") { clearHighlight(); host.focus({ preventScroll:true }); }
+        else goToResult(e.shiftKey ? -1 : 1);
+      }
+    };
+    searchStatus = element(searchBox, "span", "dbd-search-status");
+    searchStatus.setAttribute("aria-live", "polite");
+    previousResult = button(searchBox, "", "↑", "Предыдущий результат", () => goToResult(-1));
+    nextResult = button(searchBox, "", "↓", "Следующий результат", () => goToResult(1));
+    clearSearch = button(searchBox, "", "×", "Сбросить выделение", clearHighlight);
+  }
   const tail = element(bar, "div", "dbd-actions");
-  if (preview) button(tail, "", "Открыть ↗", "Открыть редактор схемы", onOpen);
+  if (preview) {
+    const expand = button(tail, "", "⤢", "Развернуть или свернуть превью", () => {
+      const next = host.classList.toggle("dbd-preview-expanded");
+      expand.textContent = next ? "⤡" : "⤢";
+      requestAnimationFrame(() => fit());
+    });
+    button(tail, "", "Открыть ↗", "Открыть редактор схемы", onOpen);
+  }
   else {
     button(tail, "dbd-source", "DBML", "Открыть исходный текст", onSource);
     const properties = button(tail, "", "Свойства", "Свойства холста", () => {
@@ -1423,8 +1571,10 @@ function renderCanvas(root, options) {
     button(tail, "", "SQL", "Импорт и экспорт SQL", e => onMenu(e, [
       ["Импорт SQL…", () => options.onSQL(true)], ["Экспорт SQL…", () => options.onSQL(false)]
     ]));
-    const undo = button(tail, "", "↶", "Отменить последнее изменение", onUndo);
+    const undo = button(tail, "", "↶", "Отменить последнее изменение (⌘Z)", onUndo);
     undo.disabled = !options.canUndo;
+    const redo = button(tail, "", "↷", "Повторить отменённое изменение (⌘⇧Z)", onRedo);
+    redo.disabled = !options.canRedo;
     const newNote = button(tail, "", "+ Заметка", "Добавить заметку", () => {
       const r = viewport.getBoundingClientRect();
       const center = local(r.left + r.width / 2, r.top + r.height / 2);
@@ -1436,36 +1586,15 @@ function renderCanvas(root, options) {
       if (finishStickyText && e.button === 0) e.preventDefault();
     };
   }
-  let search, searchStatus, previousResult, nextResult, clearSearch;
-  if (!preview) {
-    const bar = element(host,"div","dbd-search-bar");
-    search = element(bar,"input","dbd-search-input");
-    search.type = "search"; search.placeholder = "Найти таблицу или колонку";
-    search.setAttribute("aria-label","Найти таблицу или колонку");
-    search.value = filter.query ?? "";
-    search.oninput = () => { filter.query = search.value; filter.table = null; refreshHighlight(); };
-    search.onkeydown = e => {
-      if (e.isComposing) return;
-      if (e.key === "Enter" || e.key === "Escape") {
-        e.preventDefault(); e.stopPropagation();
-        if (e.key === "Escape") clearHighlight();
-        else goToResult(e.shiftKey ? -1 : 1);
-      }
-    };
-    searchStatus = element(bar,"span","dbd-search-status");
-    searchStatus.setAttribute("aria-live","polite");
-    previousResult = button(bar,"","↑","Предыдущий результат",() => goToResult(-1));
-    nextResult = button(bar,"","↓","Следующий результат",() => goToResult(1));
-    clearSearch = button(bar,"","×","Сбросить выделение",clearHighlight);
-  }
   const workspace = element(host, "div", "dbd-workspace");
   const viewport = element(workspace, "div", "dbd-viewport");
   const world = element(viewport, "div", "dbd-world");
   const wires = svg(world, "svg", { class: "dbd-wires", width: "1", height: "1", "aria-hidden": "true" });
-  let zoomReadout;
+  let zoomReadout, updateMinimapVp, drawMinimap, renderZones;
   function transform() {
     world.style.transform = "translate(" + camera.x + "px," + camera.y + "px) scale(" + camera.z + ")";
     if (zoomReadout) zoomReadout.textContent = Math.round(camera.z * 100) + "%";
+    updateMinimapVp?.();
   }
   function local(x, y) {
     const r = viewport.getBoundingClientRect();
@@ -1506,6 +1635,9 @@ function renderCanvas(root, options) {
   function locateRow(table, column, right) {
     const row = rows.get(table).get(column), p = pos.get(table);
     const card = cards.get(table), list = row.parentElement;
+    if (host.dataset.dbdLod === "compact" || row.hidden) {
+      return { x: p.x + (right ? card.offsetWidth : 0), y: p.y + Math.min(card.offsetHeight, 46) / 2 };
+    }
     let y = row.offsetTop + ROW / 2;
     if (list !== card) {
       y = list.offsetTop + Math.max(0, Math.min(list.clientHeight, y - list.scrollTop));
@@ -1542,7 +1674,7 @@ function renderCanvas(root, options) {
     const count = selection.matches.length;
     const hasQuery = Boolean(filter.query?.trim());
     searchStatus.textContent = hasQuery ? (count ? `Результаты: ${resultIndex < 0 ? count : (resultIndex+1) + "/" + count}` : "Совпадений нет")
-      : filter.table ? "Связи · " + filter.table : "";
+      : filter.table ? "Связи · " + filter.table : filter.domain ? "Домен · " + filter.domain : "";
     previousResult.hidden = nextResult.hidden = !hasQuery;
     previousResult.disabled = nextResult.disabled = !count;
     clearSearch.hidden = !selection.active && !search.value;
@@ -1553,7 +1685,7 @@ function renderCanvas(root, options) {
     showHighlight(); drawWires();
   }
   function clearHighlight() {
-    filter.query = ""; filter.table = null; search.value = "";
+    filter.query = ""; filter.table = null; filter.domain = null; search.value = "";
     refreshHighlight();
   }
   function goToResult(step) {
@@ -1563,23 +1695,32 @@ function renderCanvas(root, options) {
     showHighlight();
     openProblem(selection.matches[resultIndex]);
   }
+  let hoverClear;
+  function clearWireHover() {
+    hoverClear?.();
+    hoverClear = null;
+  }
   function drawWires() {
+    clearWireHover();
     const draft = wires.querySelector(".dbd-draft");
     wires.replaceChildren();
+    const wireEls = [];
     for (const {ref, settings, child, parent, one} of relations) {
       const source = pos.get(ref.from.table);
       const target = pos.get(ref.to.table);
       const from = { ...source, width:cards.get(ref.from.table).offsetWidth };
       const to = { ...target, width:cards.get(ref.to.table).offsetWidth };
-      const line = setAccent(svg(wires, "path", { class:"dbd-wire" }),source.color);
-      const arrow = one ? null : setAccent(svg(wires, "path", { class:"dbd-wire dbd-arrow" }),source.color);
+      const wireColor = domains.get(domainOf(ref.from.table)) || source.color;
+      const line = setAccent(svg(wires, "path", { class:"dbd-wire" }), wireColor);
+      const arrow = one && layout.notation !== "crowsfoot" ? null : setAccent(svg(wires, "path", { class:"dbd-wire dbd-arrow" }), wireColor);
       const hit = preview ? null : svg(wires, "path", { class:"dbd-hit" });
       for (const path of [line,arrow]) if (path) {
         path.dataset.emphasis = selection.active ? (selection.wires.has(ref) ? "strong" : "dim") : "";
+        wireEls.push(path);
       }
       function updatePath(via) {
         const { path, tip } = wireGeometry(from, to, locate(ref.from, false).y, locate(ref.to, false).y,
-          via, one ? null : child === ref.from);
+          via, one ? null : child === ref.from, layout.notation);
         line.setAttribute("d", path);
         hit?.setAttribute("d", path);
         if (arrow) arrow.setAttribute("d", tip);
@@ -1588,10 +1729,34 @@ function renderCanvas(root, options) {
       if (preview) continue;
       const label = endpointLabel;
       svg(hit,"title").textContent = (one ? "Один к одному" : "Один ко многим") + " · " + label(parent) + " → " +
-        label(child) + "\nПотяните линию, чтобы изменить изгиб";
+        label(child) + "\nПотяните линию, чтобы изменить изгиб" + (settings?.via ? "\nДвойной щелчок сбрасывает изгиб" : "");
+      hit.addEventListener("pointerenter", () => {
+        if (selection.active) return;
+        clearWireHover();
+        const touched = [];
+        for (const el of wireEls) {
+          el.dataset.hover = el === line || el === arrow ? "strong" : "dim";
+          touched.push(el);
+        }
+        for (const end of [ref.from, ref.to]) {
+          const card = cards.get(end.table);
+          if (card) { card.dataset.hover = "strong"; touched.push(card); }
+          for (const col of endpointColumns(end)) {
+            const r = rows.get(end.table)?.get(col);
+            if (r) { r.dataset.hover = "strong"; touched.push(r); }
+          }
+        }
+        hoverClear = () => { for (const el of touched) delete el.dataset.hover; };
+      });
+      hit.addEventListener("pointerleave", clearWireHover);
       const field = wireFields(ref);
       const mode = (props) => onEdit({ kind:"cardinality", ...field, offset:ref.opSpan[0], ...props });
       let dragged = false;
+      hit.addEventListener("dblclick", e => {
+        if (!settings?.via) return;
+        e.preventDefault(); e.stopPropagation();
+        onEdit({ kind:"route", ...field, via:null });
+      });
       hit.addEventListener("pointerdown", e => {
         if (e.button !== 0) return;
         e.stopPropagation();
@@ -1654,7 +1819,7 @@ function renderCanvas(root, options) {
     const name = fresh("table", doc.tables.map(t => t.name));
     onEdit({ kind: "addTable", name }, p, { table: name });
   }
-  function editable(parent, cls, value, title, commit, auto) {
+  function editable(parent, cls, value, title, commit, auto, onTab) {
     if (preview) return element(parent, "span", cls, value);
     const label = button(parent, cls + " dbd-label", value, title, start);
     function start() {
@@ -1668,7 +1833,7 @@ function renderCanvas(root, options) {
       input.value = value; input.setAttribute("aria-label", title);
       if (field) input.oninput = () => { label.textContent = input.value; };
       let done = false;
-      function finish(save) {
+      function finish(save, tab) {
         if (done) return;
         done = true;
         const next = input.value.trim();
@@ -1676,12 +1841,16 @@ function renderCanvas(root, options) {
         label.textContent = value;
         label.classList.remove("dbd-measuring");
         label.hidden = false;
-        if (save && next && next !== value) commit(next);
+        const changed = save && next && next !== value;
+        if (changed) commit(next, tab);
+        else if (tab && onTab) onTab();
       }
-      input.onblur = () => finish(true);
+      input.onblur = () => finish(true, false);
       input.onkeydown = e => {
-        if (e.key === "Enter" || e.key === "Escape") {
-          e.preventDefault(); e.stopPropagation(); finish(e.key === "Enter");
+        if (e.key === "Tab" && !e.shiftKey && onTab) {
+          e.preventDefault(); e.stopPropagation(); finish(true, true);
+        } else if (e.key === "Enter" || e.key === "Escape") {
+          e.preventDefault(); e.stopPropagation(); finish(e.key === "Enter", false);
         }
       };
       input.focus(); input.select();
@@ -1689,23 +1858,64 @@ function renderCanvas(root, options) {
     if (auto) queueMicrotask(start);
     return label;
   }
+  function snapCard(key, card, rx, ry, ev) {
+    if (ev.altKey) return { x: rx, y: ry, gx: null, gy: null };
+    if (ev.shiftKey) return { x: Math.round(rx / GRID) * GRID, y: Math.round(ry / GRID) * GRID, gx: null, gy: null };
+    const w = card.offsetWidth, h = card.offsetHeight, tol = 6;
+    let bestDx = tol + 1, bestDy = tol + 1, nx = rx, ny = ry, gx = null, gy = null;
+    for (const [otherKey, otherCard] of cards) {
+      if (otherKey === key) continue;
+      const op = pos.get(otherKey), ow = otherCard.offsetWidth, oh = otherCard.offsetHeight;
+      for (const tx of [op.x, op.x + ow / 2, op.x + ow]) {
+        for (const sx of [rx, rx + w / 2, rx + w]) {
+          const d = Math.abs(tx - sx);
+          if (d < bestDx) { bestDx = d; nx = rx + (tx - sx); gx = tx; }
+        }
+      }
+      for (const ty of [op.y, op.y + oh / 2, op.y + oh]) {
+        for (const sy of [ry, ry + h / 2, ry + h]) {
+          const d = Math.abs(ty - sy);
+          if (d < bestDy) { bestDy = d; ny = ry + (ty - sy); gy = ty; }
+        }
+      }
+    }
+    return { x: nx, y: ny, gx, gy };
+  }
   function enableDrag(handle, card, key, target) {
     handle.onpointerdown = e => {
       if (e.button !== 0 || e.target.closest("button,input,textarea")) return;
       e.stopPropagation();
       const p = pos.get(key);
       const x = e.clientX, y = e.clientY;
-      const update = (nx,ny) => {
+      let guideX, guideY;
+      const clearGuides = () => { guideX?.remove(); guideY?.remove(); guideX = guideY = null; };
+      const showGuides = (gx, gy) => {
+        if (gx !== null) {
+          guideX ??= element(world, "div", "dbd-guide dbd-guide-x");
+          guideX.style.left = gx + "px";
+        } else { guideX?.remove(); guideX = null; }
+        if (gy !== null) {
+          guideY ??= element(world, "div", "dbd-guide dbd-guide-y");
+          guideY.style.top = gy + "px";
+        } else { guideY?.remove(); guideY = null; }
+      };
+      const update = (nx, ny) => {
         pos.set(key, { ...p, x: nx, y: ny });
         card.style.left = nx + "px"; card.style.top = ny + "px";
+        renderZones?.();
+        drawMinimap?.();
         if (target.table !== undefined) drawWires();
       };
-      gesture(e, ev => update(p.x + (ev.clientX - x) / camera.z, p.y + (ev.clientY - y) / camera.z),
-        () => {
-          const next = pos.get(key);
-          if (next.x !== p.x || next.y !== p.y) onEdit({kind:"layout", ...target}, next);
-          else if (finishStickyText) host.focus({ preventScroll:true });
-        }, () => update(p.x,p.y));
+      gesture(e, ev => {
+        const s = snapCard(key, card, p.x + (ev.clientX - x) / camera.z, p.y + (ev.clientY - y) / camera.z, ev);
+        update(s.x, s.y);
+        showGuides(s.gx, s.gy);
+      }, () => {
+        clearGuides();
+        const next = pos.get(key);
+        if (next.x !== p.x || next.y !== p.y) onEdit({kind:"layout", ...target}, next);
+        else if (finishStickyText) host.focus({ preventScroll:true });
+      }, () => { clearGuides(); update(p.x, p.y); });
     };
   }
   function layerActions(target) {
@@ -1728,6 +1938,10 @@ function renderCanvas(root, options) {
     };
     return control;
   }
+  function updateScrollFade(list) {
+    list.dataset.scrollTop = list.scrollTop > 2 ? "1" : "0";
+    list.dataset.scrollBottom = list.scrollTop + list.clientHeight < list.scrollHeight - 2 ? "1" : "0";
+  }
   function scrollList(parent, cls, count, limit, table, label) {
     if (count <= limit) return parent;
     const list = element(parent, "div", cls + " dbd-scroll-list");
@@ -1735,6 +1949,7 @@ function renderCanvas(root, options) {
     list.setAttribute("role", "region");
     list.setAttribute("aria-label", label + " · " + table);
     list.addEventListener("wheel", e => { if (!e.ctrlKey && !e.metaKey) e.stopPropagation(); });
+    list.addEventListener("scroll", () => updateScrollFade(list));
     scrollLists.push({ list, limit, key:JSON.stringify([table, cls]) });
     return list;
   }
@@ -1744,16 +1959,13 @@ function renderCanvas(root, options) {
     cards.set(name, card);
     rows.set(name, new Map());
     card.style.left = p.x + "px"; card.style.top = p.y + "px";
-    setAccent(card,p.color);
+    const domainColor = domains.get(domainOf(name));
+    setAccent(card, domainColor || p.color);
     card.dataset.table = name;
     markProblem(card,name);
     card.style.zIndex = layers.get("table:" + name);
     const head = element(card, "div", "dbd-head");
-    const domainColor = domains.get(domainOf(name));
-    if (domainColor) {
-      head.classList.add("dbd-domain-head");
-      setAccent(head,domainColor);
-    }
+    if (domainColor) head.classList.add("dbd-domain-head");
     element(head, "span", "dbd-grip", "⠿");
     const heading = element(head, "div", "dbd-heading");
     editable(heading, "dbd-title", name, "Переименовать таблицу " + name,
@@ -1770,7 +1982,7 @@ function renderCanvas(root, options) {
         onEdit({ kind:"renameTable", table:name, name:next }))]);
       choices.push(["Показать связи таблицы", () => {
         if (filter.table === name) clearHighlight();
-        else { filter.query = ""; search.value = ""; filter.table = name; refreshHighlight(); }
+        else { filter.query = ""; search.value = ""; filter.domain = null; filter.table = name; refreshHighlight(); }
       }]);
       choices.push(...layerActions({ table:name }));
       choices.push(["Удалить таблицу", () => onEdit({ kind: "dropTable", table: name })]);
@@ -1782,7 +1994,7 @@ function renderCanvas(root, options) {
       card.classList.add("dbd-scroll-columns");
       columns.addEventListener("scroll", drawWires);
     }
-    for (const col of t.columns) {
+    for (const [colIdx, col] of t.columns.entries()) {
       const row = element(columns, "div", "dbd-row");
       rows.get(name).set(col.name, row);
       row.dataset.column = col.name;
@@ -1790,23 +2002,40 @@ function renderCanvas(root, options) {
       const keys = col.attrs.map(a => a.key);
       const fk = keys.includes("fk") || foreign.has(problemKey(name,col.name));
       const pk = primary.get(name).includes(col.name);
+      const hasKey = pk || fk || keys.includes("unique") || relColumns.has(problemKey(name, col.name));
+      row.dataset.hasKey = hasKey ? "1" : "0";
       const field = { table: name, column: col.name };
       const badges = element(row, "div", "dbd-constraints");
-      if (pk) element(badges, "span", "dbd-key", "PK").title = "Первичный ключ";
-      if (fk) element(badges, "span", "dbd-key", "FK").title = "Внешний ключ";
-      if (keys.includes("unique")) element(badges, "span", "dbd-key", "UQ").title = "UNIQUE — уникальное значение";
+      if (pk) element(badges, "span", "dbd-key dbd-key-pk", "PK").title = "Первичный ключ";
+      if (fk) element(badges, "span", "dbd-key dbd-key-fk", "FK").title = "Внешний ключ";
+      if (keys.includes("unique")) element(badges, "span", "dbd-key dbd-key-uq", "UQ").title = "UNIQUE — уникальное значение";
+      if (keys.includes("increment")) element(badges, "span", "dbd-key dbd-key-ai", "AI").title = "Автоинкремент";
+      let startTypeEdit;
       const columnLabel = editable(row, "dbd-col", col.name, "Имя колонки " + col.name,
-        next => onEdit({ kind: "renameColumn", ...field, name: next }), focus?.table === name && focus?.column === col.name);
+        (next, tab) => onEdit({ kind: "renameColumn", ...field, name: next }, null, tab ? { table: name, column: next, field: "type" } : null),
+        focus?.table === name && focus?.column === col.name && focus?.field !== "type", () => startTypeEdit?.());
       if (row.title) columnLabel.title = row.title;
-      editable(row, "dbd-type", col.type, "SQL-тип " + col.name,
-        type => onEdit({ kind: "setType", ...field, type }), false);
+      const typeLabel = editable(row, "dbd-type", col.type, "SQL-тип " + col.name,
+        type => onEdit({ kind: "setType", ...field, type }),
+        focus?.table === name && focus?.column === col.name && focus?.field === "type");
+      const enumDef = enumMap.get(col.type.replace(/^"(.*)"$/, "$1"));
+      if (enumDef) {
+        typeLabel.classList.add("dbd-type-enum");
+        typeLabel.title = "Enum " + enumDef.name + ": " + enumDef.values.map(v => v.name).join(", ");
+      }
+      startTypeEdit = () => typeLabel.click();
       const required = keys.includes("not null") || keys.includes("increment") || /^(small|big)?serial$/i.test(col.type) || (pk && !keys.includes("null"));
       const nullBadge = element(row, "span", required ? "dbd-required" : "dbd-nullable", required ? "NOT NULL" : "NULL");
       nullBadge.title = required ? "Обязательное поле" : "Допускается значение NULL";
       if (!preview) {
-        const choices = (t.indexes.some(index => index.primary) ? ["not null", "unique"] : ["pk", "not null", "unique"]).map(key => [
-          key.toUpperCase(), () => onEdit({ kind: "toggle", ...field, key }), null, keys.includes(key)]);
+        const toggleKeys = t.indexes.some(index => index.primary) ? ["not null", "unique", "increment"] : ["pk", "not null", "unique", "increment"];
+        const choices = toggleKeys.map(key => [
+          key === "increment" ? "INCREMENT (AI)" : key.toUpperCase(),
+          () => onEdit({ kind: "toggle", ...field, key }), null, keys.includes(key)]);
+        choices.push(["Значение по умолчанию…", () => options.onDefault(field, col.default ?? "")]);
         choices.push(["Комментарий…", () => options.onComment(field, col.note?.text ?? "")]);
+        if (colIdx > 0) choices.push(["Поднять выше", () => onEdit({ kind: "moveColumn", ...field, direction: -1 })]);
+        if (colIdx < t.columns.length - 1) choices.push(["Опустить ниже", () => onEdit({ kind: "moveColumn", ...field, direction: 1 })]);
         const dependent = t.indexes.filter(index => index.columns.includes(col.name)).length;
         const dropLabel = dependent ? "Удалить колонку и связанные индексы (" + dependent + ")" : "Удалить колонку";
         choices.push([dropLabel, () => onEdit({ kind: "dropColumn", ...field })]);
@@ -1831,7 +2060,11 @@ function renderCanvas(root, options) {
           };
         }
       }
-      if (col.note?.text) element(row, "div", "dbd-comment dbd-column-comment", col.note.text);
+      if (col.default !== undefined || col.note?.text) {
+        const meta = element(row, "div", "dbd-col-meta");
+        if (col.default !== undefined) element(meta, "div", "dbd-default", "default: " + col.default);
+        if (col.note?.text) element(meta, "div", "dbd-comment dbd-column-comment", col.note.text);
+      }
     }
     const footer = element(card, "div", "dbd-foot");
     if (!preview) button(footer, "", "+ Колонка", "Добавить колонку в " + name, () => {
@@ -1954,8 +2187,38 @@ function renderCanvas(root, options) {
     };
     enableDrag(card, card, entry, {noteId:note.id});
   }
+  function renderEnum(enumDef) {
+    const p = pos.get(enumDef);
+    const card = element(world, "section", "dbd-card dbd-enum");
+    cards.set(enumDef, card);
+    card.dataset.enum = enumDef.name;
+    card.style.left = p.x + "px"; card.style.top = p.y + "px";
+    card.style.zIndex = layers.get("enum:" + enumDef.name);
+    setAccent(card, p.color);
+    const head = element(card, "div", "dbd-head");
+    element(head, "span", "dbd-grip", "⠿");
+    const heading = element(head, "div", "dbd-heading");
+    element(heading, "div", "dbd-title", enumDef.name);
+    element(heading, "div", "dbd-enum-badge", "ENUM");
+    for (const v of enumDef.values) {
+      const row = element(card, "div", "dbd-enum-row");
+      element(row, "span", "", v.name);
+      if (v.note) element(row, "span", "dbd-comment", v.note.text);
+    }
+    if (!preview) {
+      bindCardMenu(card, head, "dbd-menu", "Действия с Enum " + enumDef.name, () => [
+        ...PALETTE.map((color, i) => [
+          ["Индиго", "Зелёный", "Янтарный", "Сиреневый", "Розовый", "Синий"][i],
+          () => onEdit({ kind: "layout", enumName: enumDef.name }, { ...pos.get(enumDef), color }), color
+        ]),
+        ...layerActions({ enumName: enumDef.name })
+      ]);
+      enableDrag(head, card, enumDef, { enumName: enumDef.name });
+    }
+  }
   for (const t of doc.tables) renderCard(t);
   for (const note of doc.notes) renderSticky(note);
+  for (const enumDef of doc.enums ?? []) renderEnum(enumDef);
   if (!preview) showHighlight();
   if (!preview) {
     const sidebar = element(workspace, "aside", "dbd-problem-sidebar");
@@ -1970,16 +2233,66 @@ function renderCanvas(root, options) {
     toggle.setAttribute("aria-expanded",String(!panel.hidden));
     if (!problems.length) element(panel, "p", "", "Проблем нет.");
     else for (const issue of problems) {
-      const item = button(panel, "dbd-problem-item", issue.message, issue.message, () => openProblem(issue));
-      item.dataset.problem = issue.level;
+      const box = element(panel, "div", "dbd-problem-row");
+      box.dataset.problem = issue.level;
+      const item = button(box, "dbd-problem-item", issue.message, issue.message, () => openProblem(issue));
       item.setAttribute("aria-label",(issue.level === "error" ? "Ошибка. " : "Предупреждение. ") + issue.message);
+      if (issue.code === "unindexed-foreign-key" && issue.columns?.length) {
+        const table = doc.tables.find(t => t.name === issue.table);
+        if (table) button(box, "dbd-problem-fix", "Создать индекс", "Добавить покрывающий индекс", () => {
+          const name = fresh("ix_" + issue.columns.join("_"), table.indexes.map(i => i.name));
+          onEdit({ kind: "addIndex", table: issue.table, index: { name, columns: issue.columns, unique: false } });
+        });
+      } else if (issue.code === "missing-primary-key") {
+        button(box, "dbd-problem-fix", "Задать PK", "Выбрать колонки первичного ключа", () => options.onPrimary(issue.table, onEdit));
+      }
     }
   }
+  const zoneEls = new Map();
+  renderZones = () => {
+    for (const el of zoneEls.values()) el.remove();
+    zoneEls.clear();
+    if (!layout.domainZones || !domains.size) return;
+    const byDomain = new Map([...domains.keys()].map(d => [d, []]));
+    for (const t of doc.tables) {
+      const d = domainOf(t.name);
+      if (byDomain.has(d)) byDomain.get(d).push([t.name, cards.get(t.name)]);
+    }
+    for (const [d, list] of byDomain) {
+      if (!list.length) continue;
+      const zx = Math.min(...list.map(([n]) => pos.get(n).x)) - 22;
+      const zy = Math.min(...list.map(([n]) => pos.get(n).y)) - 34;
+      const zr = Math.max(...list.map(([n, c]) => pos.get(n).x + c.offsetWidth)) + 22;
+      const zb = Math.max(...list.map(([n, c]) => pos.get(n).y + c.offsetHeight)) + 22;
+      const zone = element(world, "div", "dbd-domain-zone");
+      world.insertBefore(zone, wires);
+      zone.style.left = zx + "px"; zone.style.top = zy + "px";
+      zone.style.width = (zr - zx) + "px"; zone.style.height = (zb - zy) + "px";
+      setAccent(zone, domains.get(d));
+      element(zone, "span", "dbd-domain-zone-label", d);
+      zoneEls.set(d, zone);
+    }
+  };
+  function applyLod(mode) {
+    viewState.lod = mode;
+    host.dataset.dbdLod = mode;
+    for (const table of doc.tables) {
+      const rowMap = rows.get(table.name);
+      if (!rowMap) continue;
+      for (const row of rowMap.values()) {
+        row.hidden = mode === "keys" && row.dataset.hasKey !== "1";
+      }
+    }
+  }
+  applyLod(viewState.lod);
   function arrangeCards() {
     for (const { list, limit } of scrollLists) {
-      const last = list.children[limit - 1];
+      const visible = [...list.children].filter(el => !el.hidden);
+      const last = visible[Math.min(limit, visible.length) - 1];
+      if (!last) { list.style.maxHeight = ""; continue; }
       const height = last.offsetTop + last.offsetHeight;
       if (list.style.maxHeight !== height + "px") list.style.maxHeight = height + "px";
+      updateScrollFade(list);
     }
     const sizes = [...cards.values()].map(card => ({ width:card.offsetWidth, height:card.offsetHeight }));
     pos = positions(doc, layout, sizes);
@@ -1987,6 +2300,8 @@ function renderCanvas(root, options) {
       const p = pos.get(key);
       card.style.left = p.x + "px"; card.style.top = p.y + "px";
     }
+    renderZones();
+    drawMinimap?.();
     drawWires();
     if (preview) fit();
   }
@@ -1995,6 +2310,7 @@ function renderCanvas(root, options) {
   for (const card of cards.values()) ro.observe(card);
   for (const { list, key, limit } of scrollLists) {
     list.scrollTop = scroll?.get(key) ?? 0;
+    updateScrollFade(list);
     for (let i = 0; i < limit; i++) ro.observe(list.children[i]);
   }
   if (focus?.column) {
@@ -2002,6 +2318,7 @@ function renderCanvas(root, options) {
     const list = row?.closest(".dbd-column-list");
     if (list && row.offsetTop + ROW > list.scrollTop + list.clientHeight) {
       list.scrollTop = row.offsetTop + ROW - list.clientHeight;
+      updateScrollFade(list);
     }
   }
   if (scrollLists.length) drawWires();
@@ -2009,8 +2326,13 @@ function renderCanvas(root, options) {
     const legend = element(viewport, "aside", "dbd-domain-legend");
     legend.setAttribute("aria-label","Цвета доменов");
     for (const [name, color] of domains) {
-      const item = element(legend, "div", "dbd-domain-item");
-      setAccent(element(item, "span", "dbd-domain-swatch"),color);
+      const item = preview ? element(legend, "div", "dbd-domain-item") : button(legend, "dbd-domain-item", "", "Выделить домен " + name, () => {
+        if (filter.domain === name) clearHighlight();
+        else { filter.query = ""; search.value = ""; filter.table = null; filter.domain = name; refreshHighlight(); }
+      });
+      setAccent(item, color);
+      if (filter.domain === name) item.dataset.active = "1";
+      setAccent(element(item, "span", "dbd-domain-swatch"), color);
       element(item, "span", "", name);
     }
     legend.addEventListener("wheel", e => e.stopPropagation());
@@ -2032,17 +2354,22 @@ function renderCanvas(root, options) {
   });
   if (!cards.size) element(viewport, "div", "dbd-empty", preview ? "Открыть пустую схему ↗" : "Дважды щёлкните по холсту, чтобы создать таблицу");
   viewport.oncontextmenu = e => {
-    if (e.target.closest(".dbd-card,.dbd-hit,.dbd-domain-legend")) return;
+    if (e.target.closest(".dbd-card,.dbd-hit,.dbd-domain-legend,.dbd-minimap")) return;
     e.preventDefault(); e.stopPropagation();
     const p = local(e.clientX, e.clientY);
     const choices = preview ? [] : [["Добавить таблицу", () => addTable(p)], ["Добавить заметку", () => addSticky(p)]];
+    const flushSticky = () => {
+      const change = finishStickyText?.();
+      if (change) onEdit(change);
+    };
     choices.push(...["png","svg"].map(format => [
-      "Экспортировать " + format.toUpperCase(), () => {
-        const change = finishStickyText?.();
-        if (change) onEdit(change);
-        options.onSnapshot(format);
-      }
+      "Экспортировать " + format.toUpperCase(), () => { flushSticky(); options.onSnapshot(format); }
     ]));
+    if (options.onCopySnapshot) {
+      choices.push(...["png","svg"].map(format => [
+        "Копировать " + format.toUpperCase(), () => { flushSticky(); options.onCopySnapshot(format); }
+      ]));
+    }
     onMenu(e, choices);
   };
   if (preview) {
@@ -2053,18 +2380,85 @@ function renderCanvas(root, options) {
   viewport.ondblclick = e => {
     if (!e.target.closest(".dbd-card,.dbd-hit,.dbd-domain-legend")) addTable(local(e.clientX,e.clientY));
   };
-  viewport.onpointerdown = e => {
-    if (![0,1].includes(e.button) || e.target.closest(".dbd-card,.dbd-hit,.dbd-domain-legend")) return;
+  let spacePan = false;
+  viewport.addEventListener("pointerdown", e => {
+    if (!spacePan && (![0,1].includes(e.button) || e.target.closest(".dbd-card,.dbd-hit,.dbd-domain-legend,.dbd-minimap"))) return;
+    if (spacePan && e.button !== 0) return;
+    e.stopPropagation();
     host.focus();
     const x = e.clientX, y = e.clientY, cx = camera.x, cy = camera.y;
     gesture(e, ev => { camera.x = cx + ev.clientX - x; camera.y = cy + ev.clientY - y; transform(); }, () => {});
-  };
+  }, true);
   viewport.addEventListener("wheel", e => {
     e.preventDefault();
     if (e.shiftKey) { camera.x -= e.deltaY; transform(); }
     else zoom(camera.z * Math.exp(-e.deltaY * 0.002), e.clientX, e.clientY);
   }, { passive: false });
+  const minimap = element(viewport, "div", "dbd-minimap");
+  const miniSvg = svg(minimap, "svg", { class: "dbd-minimap-svg", viewBox: "0 0 152 100" });
+  let miniBounds = { x: 0, y: 0, scale: 1 };
+  let miniVpRect;
+  updateMinimapVp = () => {
+    if (!miniVpRect || !viewport.clientWidth || !viewport.clientHeight) return;
+    const vx = -camera.x / camera.z, vy = -camera.y / camera.z;
+    const vw = viewport.clientWidth / camera.z, vh = viewport.clientHeight / camera.z;
+    miniVpRect.setAttribute("x", String((vx - miniBounds.x) * miniBounds.scale));
+    miniVpRect.setAttribute("y", String((vy - miniBounds.y) * miniBounds.scale));
+    miniVpRect.setAttribute("width", String(Math.max(4, vw * miniBounds.scale)));
+    miniVpRect.setAttribute("height", String(Math.max(4, vh * miniBounds.scale)));
+  };
+  drawMinimap = () => {
+    minimap.hidden = !cards.size;
+    if (!cards.size) return;
+    const boxes = [...cards].map(([key, card]) => {
+      const p = pos.get(key);
+      return { key, p, w: card.offsetWidth, h: card.offsetHeight };
+    });
+    const minX = Math.min(...boxes.map(b => b.p.x)) - 40;
+    const minY = Math.min(...boxes.map(b => b.p.y)) - 40;
+    const maxX = Math.max(...boxes.map(b => b.p.x + b.w)) + 40;
+    const maxY = Math.max(...boxes.map(b => b.p.y + b.h)) + 40;
+    const scale = Math.min(152 / Math.max(1, maxX - minX), 100 / Math.max(1, maxY - minY));
+    miniBounds = { x: minX, y: minY, scale };
+    miniSvg.replaceChildren();
+    for (const { key, p, w, h } of boxes) {
+      const domainColor = typeof key === "string" ? domains.get(domainOf(key)) : null;
+      const fill = domainColor || p.color;
+      svg(miniSvg, "rect", {
+        x: (p.x - minX) * scale, y: (p.y - minY) * scale,
+        width: Math.max(2, w * scale), height: Math.max(2, h * scale),
+        rx: 1.5, fill, "fill-opacity": "0.65"
+      });
+    }
+    miniVpRect = svg(miniSvg, "rect", { class: "dbd-minimap-vp", rx: 1.5 });
+    updateMinimapVp();
+  };
+  const panFromMini = ev => {
+    const r = miniSvg.getBoundingClientRect();
+    const wx = miniBounds.x + (ev.clientX - r.left) / (r.width / 152) / miniBounds.scale;
+    const wy = miniBounds.y + (ev.clientY - r.top) / (r.height / 100) / miniBounds.scale;
+    camera.x = viewport.clientWidth / 2 - wx * camera.z;
+    camera.y = viewport.clientHeight / 2 - wy * camera.z;
+    transform();
+  };
+  minimap.addEventListener("pointerdown", e => {
+    if (e.button !== 0) return;
+    e.stopPropagation();
+    panFromMini(e);
+    gesture(e, panFromMini, () => {});
+  });
+  minimap.addEventListener("wheel", e => e.stopPropagation());
+  ro.observe(viewport);
+  drawMinimap();
   const tools = element(host, "div", "dbd-tools");
+  const lodLabels = { full: "Все поля", keys: "Ключи", compact: "Шапки" };
+  const lodOrder = ["full", "keys", "compact"];
+  const lodBtn = button(tools, "", lodLabels[viewState.lod], "Уровень детализации таблиц", () => {
+    const next = lodOrder[(lodOrder.indexOf(viewState.lod) + 1) % lodOrder.length];
+    applyLod(next);
+    lodBtn.textContent = lodLabels[next];
+    arrangeCards();
+  });
   function step(factor) {
     const r = viewport.getBoundingClientRect();
     zoom(camera.z * factor, r.left + r.width / 2, r.top + r.height / 2);
@@ -2085,10 +2479,34 @@ function renderCanvas(root, options) {
   button(tools, "dbd-dots-toggle", "Точки", "Показывать сетку и точки привязки", options.onToggleDots);
   transform();
   host.onkeydown = e => {
-    if (!e.target.closest("input,textarea") && (e.ctrlKey || e.metaKey) && e.code === "KeyZ" && !e.shiftKey) {
-      e.preventDefault(); e.stopPropagation(); onUndo();
+    if (e.target.closest("input,textarea")) return;
+    if (e.code === "Space" && !e.repeat) {
+      e.preventDefault(); spacePan = true; viewport.classList.add("dbd-panning");
+      return;
+    }
+    const mod = e.ctrlKey || e.metaKey;
+    if (!mod) return;
+    if (e.code === "KeyZ") {
+      e.preventDefault(); e.stopPropagation();
+      if (e.shiftKey) onRedo?.();
+      else onUndo();
+    } else if (e.code === "KeyY") {
+      e.preventDefault(); e.stopPropagation(); onRedo?.();
+    } else if (e.code === "KeyF") {
+      e.preventDefault(); e.stopPropagation();
+      search?.focus(); search?.select();
+    } else if (e.code === "Digit0") {
+      e.preventDefault(); e.stopPropagation(); fit();
+    } else if (e.code === "Equal" || e.code === "NumpadAdd") {
+      e.preventDefault(); e.stopPropagation(); step(1.25);
+    } else if (e.code === "Minus" || e.code === "NumpadSubtract") {
+      e.preventDefault(); e.stopPropagation(); step(0.8);
     }
   };
+  host.onkeyup = e => {
+    if (e.code === "Space") { spacePan = false; viewport.classList.remove("dbd-panning"); }
+  };
+  host.onblur = () => { spacePan = false; viewport.classList.remove("dbd-panning"); };
   if (options.initial || focus?.fit) fit();
   if (focus?.fit || (!focus && (options.initial || !host.ownerDocument.activeElement || host.ownerDocument.activeElement === host.ownerDocument.body))) {
     host.focus({ preventScroll: true });
@@ -2247,6 +2665,12 @@ function sqlExport(doc, dialect) {
     keys.push(cols);
     oneKeys.get(from.table).push(cols);
   }
+  const enumMap = new Map((doc.enums ?? []).map(e => [e.name, e]));
+  if (!ms) {
+    for (const e of enumMap.values()) {
+      blocks.push("CREATE TYPE " + tableSQL(e.name) + " AS ENUM (" + e.values.map(v => str(v.name)).join(", ") + ");");
+    }
+  }
   for (const table of doc.tables) {
     const target = tableSQL(table.name);
     if (names.has(target)) throw Error("Повторное имя в SQL: " + target);
@@ -2260,8 +2684,12 @@ function sqlExport(doc, dialect) {
       const one = oneKeys.get(table.name).some(key => key.length === 1 && key[0] === col.name);
       if (keys.has("null") && (isPrimary || keys.has("not null"))) throw Error("Противоречивый NULL у " + table.name + "." + col.name);
       let type;
-      try { type = typeSQL(col.type, dialect); }
-      catch (err) { throw Error(table.name + "." + col.name + " — " + err.message); }
+      const enumDef = enumMap.get(col.type.replace(/^"(.*)"$/, "$1"));
+      if (enumDef) type = ms ? "nvarchar(64)" : tableSQL(enumDef.name);
+      else {
+        try { type = typeSQL(col.type, dialect); }
+        catch (err) { throw Error(table.name + "." + col.name + " — " + err.message); }
+      }
       const serial = /^(?:big|small)?serial$/i.test(col.type);
       const increment = keys.has("increment") || (serial && ms);
       if (increment && !/^(?:smallint|int|integer|bigint|int[248])$/.test(type) &&
@@ -2281,6 +2709,7 @@ function sqlExport(doc, dialect) {
         def += " DEFAULT " + (booleanDefault ? (value === "1" ? "TRUE" : "FALSE") : value);
       }
       if (keys.has("unique") || one) def += " UNIQUE";
+      if (enumDef && ms) def += " CHECK (" + ident(col.name) + " IN (" + enumDef.values.map(v => str(v.name)).join(", ") + "))";
       defs.push(def);
       description(table.name, col.name, col.note?.text);
     }
@@ -2739,8 +3168,19 @@ class SqlDialog extends Modal {
     const message = element(form, "div", "dbd-message");
     message.setAttribute("role","alert");
     const preview = importing ? element(form, "div", "dbd-import-preview") : null;
-    const submit = element(form, "button", "mod-cta", importing ? "Предпросмотр импорта" : "Сохранить SQL как…");
+    const actions = element(form, "div", "modal-button-container");
+    const submit = element(actions, "button", "mod-cta", importing ? "Предпросмотр импорта" : "Сохранить SQL как…");
     submit.type = "submit";
+    let copy;
+    if (!importing) {
+      copy = element(actions, "button", "", "Копировать SQL");
+      copy.type = "button";
+      copy.onclick = async () => {
+        if (!input.value) return;
+        await this.contentEl.ownerDocument.defaultView.navigator.clipboard.writeText(input.value);
+        new Notice("SQL скопирован в буфер обмена");
+      };
+    }
     let pending;
     let fileRead = 0;
     function clearPreview() {
@@ -2786,8 +3226,10 @@ class SqlDialog extends Modal {
         try {
           input.value = sqlExport(this.diagram,dialect.value);
           message.textContent = ""; submit.disabled = false;
+          if (copy) copy.disabled = false;
         } catch (error) {
           input.value = ""; message.textContent = error.message; submit.disabled = true;
+          if (copy) copy.disabled = true;
         }
       };
       dialect.onchange();
@@ -2892,6 +3334,10 @@ function buildSnapshot(doc, layout, style, view = {}) {
   const bold = ' font-weight="600"';
   const cards = new Map();
   const sizes = [];
+  const pill = (px, py, pw, labelText, fill, extraRect = "", extraText = "") => [
+    rect(px, py, pw, 15, fill, ` rx="3"${extraRect}`),
+    label(labelText, px + 4, py + 11, 9, ` font-family="${escapeXML(mono)}" font-weight="600"${extraText}`)
+  ].join("\n");
   for (const table of doc.tables) {
     const starts = view.starts?.get(table.name);
     const firstColumn = starts?.columns ?? 0;
@@ -2901,55 +3347,97 @@ function buildSnapshot(doc, layout, style, view = {}) {
     const hiddenColumns = table.columns.length > columns.length;
     const hiddenIndexes = table.indexes.length > indexes.length;
     const pk = primaryColumns(table);
+    const domainColor = domains.get(domainOf(table.name));
+    const tableAccent = accentColor(domainColor || (layout.tables[table.name]?.color ?? "#576dd1"), dark);
     const fields = columns.map(col => {
       const keys = new Set(col.attrs.map(a => a.key));
-      const flags = [pk.includes(col.name) && "PK", (keys.has("fk") || foreign.has(JSON.stringify([table.name,col.name]))) && "FK",
-        keys.has("unique") && "UQ"].filter(Boolean).join(" ");
+      const flagList = [
+        pk.includes(col.name) && { text: "PK", color: "#d97706", opacity: ".22" },
+        (keys.has("fk") || foreign.has(JSON.stringify([table.name,col.name]))) && { text: "FK", color: tableAccent, opacity: ".2" },
+        keys.has("unique") && { text: "UQ", color: "#2f9e44", opacity: ".2" },
+        keys.has("increment") && { text: "AI", color: muted, opacity: ".16" }
+      ].filter(Boolean).map(f => ({ ...f, pw: Math.ceil(measure(f.text, 9, true, true) + 8) }));
+      const flagsWidth = flagList.reduce((sum, f) => sum + f.pw + 2, 0);
       const required = keys.has("not null") || keys.has("increment") || /^(small|big)?serial$/i.test(col.type) ||
         (pk.includes(col.name) && !keys.has("null"));
-      return { col, flags, required };
+      return { col, flagList, flagsWidth, required };
     });
     let nameWidth = 80, typeWidth = 60;
     let width = Math.max(WIDTH, 24 + measure(table.name,14,true));
     if (table.note) width = Math.max(width, 24 + measure(table.note.text,11));
-    for (const { col, flags } of fields) {
-      nameWidth = Math.max(nameWidth, measure(col.name,13) + (flags ? measure(flags,10,true) + 10 : 0));
+    for (const { col, flagList, flagsWidth } of fields) {
+      nameWidth = Math.max(nameWidth, measure(col.name,13) + (flagList.length ? flagsWidth + 4 : 0));
       typeWidth = Math.max(typeWidth, measure(col.type,11,false,true));
+      if (col.default !== undefined) width = Math.max(width, 24 + measure("default: " + col.default,10,false,true));
       if (col.note) width = Math.max(width, 24 + measure(col.note.text,10));
     }
-    const indexLabels = indexes.map(i => (i.primary ? "PK  " : i.unique ? "UX  " : "") + formatIndex(i));
-    for (const value of indexLabels) width = Math.max(width, 24 + measure(value,11,false,true));
-    width = Math.ceil(Math.max(width, nameWidth + typeWidth + 112));
+    const indexEntries = indexes.map(i => ({
+      badge: i.primary ? "PK" : i.unique ? "UX" : "",
+      text: formatIndex(i)
+    }));
+    for (const entry of indexEntries) {
+      width = Math.max(width, 40 + (entry.badge ? 24 : 0) + measure(entry.text,11,false,true));
+    }
+    width = Math.ceil(Math.max(width, nameWidth + typeWidth + 116));
     const header = HEAD + (table.note ? 10 : 0);
     let y = header;
     const rowY = new Map();
     const body = [label(table.name,12,25,14,bold)];
     if (table.note) body.push(label(table.note.text,12,42,11,subdued));
-    for (const { col, flags, required } of fields) {
+    for (const { col, flagList, flagsWidth, required } of fields) {
       rowY.set(col.name, y + ROW / 2);
       body.push(rect(0,y,width,1,border));
-      if (flags) body.push(label(flags,12,y+20,10,bold));
-      body.push(label(col.name,12 + (flags ? measure(flags,10,true)+10 : 0),y+20,13));
-      body.push(label(col.type,26+nameWidth,y+20,11,code));
-      body.push(label(required ? "NOT NULL" : "NULL",38+nameWidth+typeWidth,y+20,10,code));
-      if (col.note) body.push(label(col.note.text,12,y+36,10,subdued));
-      y += ROW + (col.note ? 16 : 0);
+      let fx = 10;
+      for (const f of flagList) {
+        body.push(pill(fx, y + 8, f.pw, f.text, f.color, ` fill-opacity="${f.opacity}"`));
+        fx += f.pw + 2;
+      }
+      body.push(label(col.name, 10 + (flagList.length ? flagsWidth + 4 : 0), y + 20, 13));
+      body.push(label(col.type, 24 + nameWidth, y + 20, 11, code));
+      const nullText = required ? "NOT NULL" : "NULL";
+      const nullW = Math.ceil(measure(nullText, 9, true, true) + 8);
+      const nullX = 36 + nameWidth + typeWidth;
+      body.push(required
+        ? pill(nullX, y + 8, nullW, nullText, tableAccent, ' fill-opacity=".18"')
+        : pill(nullX, y + 8, nullW, nullText, "none", ` stroke="${escapeXML(border)}"`, subdued));
+      let extraY = 0;
+      if (col.default !== undefined) {
+        body.push(label("default: " + col.default, 12, y + 35, 10, code));
+        extraY += 15;
+      }
+      if (col.note) {
+        body.push(label(col.note.text, 12, y + 35 + extraY, 10, subdued));
+        extraY += 16;
+      }
+      y += ROW + extraY;
     }
     const columnsBottom = y;
     if (hiddenColumns) {
       body.push(label(`Колонки ${firstColumn+1}–${firstColumn+columns.length} из ${table.columns.length}`,12,y+16,10,subdued));
       y += 24;
     }
-    if (indexes.length) {
-      body.push(rect(0,y,width,1,border), label("Индексы",12,y+17,11,bold));
-      y += 23;
-      for (const value of indexLabels) {
-        body.push(label(value,12,y+15,11,code)); y += 22;
+    if (indexEntries.length) {
+      const boxTop = y + 4;
+      const boxHeight = 24 + indexEntries.length * 24 + (hiddenIndexes ? 18 : 0) + 6;
+      body.push(rect(8, boxTop, width - 16, boxHeight, muted, ' rx="6" fill-opacity=".1"'));
+      body.push(label("Индексы", 16, boxTop + 17, 11, bold + subdued));
+      y = boxTop + 23;
+      for (const entry of indexEntries) {
+        body.push(rect(14, y, width - 28, 21, card, ' rx="4"'));
+        let tx = 20;
+        if (entry.badge) {
+          const bw = Math.ceil(measure(entry.badge, 9, true, true) + 8);
+          body.push(pill(tx, y + 3, bw, entry.badge, tableAccent, ' fill-opacity=".2"'));
+          tx += bw + 5;
+        }
+        body.push(label(entry.text, tx, y + 14, 11, code));
+        y += 24;
       }
       if (hiddenIndexes) {
-        body.push(label(`Индексы ${firstIndex+1}–${firstIndex+indexes.length} из ${table.indexes.length}`,12,y+14,10,subdued));
-        y += 19;
+        body.push(label(`Индексы ${firstIndex+1}–${firstIndex+indexes.length} из ${table.indexes.length}`, 16, y + 13, 10, subdued));
+        y += 18;
       }
+      y += 6;
     }
     const height = y + 8;
     cards.set("table:" + table.name, { key:table.name, width, height, header, body,
@@ -2975,6 +3463,26 @@ function buildSnapshot(doc, layout, style, view = {}) {
     cards.set("note:" + note.id, { key:note, width, height, header:noteHeader, body, sticky:true });
     sizes.push({ width, height });
   }
+  for (const enumDef of doc.enums ?? []) {
+    let width = Math.max(200, 24 + measure("ENUM " + enumDef.name, 14, true));
+    for (const v of enumDef.values) {
+      const line = v.name + (v.note ? " — " + v.note.text : "");
+      width = Math.max(width, 24 + measure(line, 12, false, true));
+    }
+    width = Math.ceil(width);
+    const header = HEAD;
+    let y = header;
+    const body = [label(enumDef.name, 12, 23, 14, bold), label("ENUM", 12, 37, 9, subdued)];
+    for (const v of enumDef.values) {
+      body.push(rect(0, y, width, 1, border));
+      body.push(label(v.name, 12, y + 17, 12, code));
+      if (v.note) body.push(label(v.note.text, 20 + measure(v.name, 12, false, true), y + 17, 10, subdued));
+      y += 24;
+    }
+    const height = y + 6;
+    cards.set("enum:" + enumDef.name, { key: enumDef, enumName: enumDef.name, width, height, header, body });
+    sizes.push({ width, height });
+  }
   const placement = positions(doc, layout, sizes);
   let left = 0, top = 0, right = 0, bottom = 0;
   const include = (x,y) => {
@@ -2994,12 +3502,36 @@ function buildSnapshot(doc, layout, style, view = {}) {
       return card.y + columns.reduce((sum,column) => sum+card.endpoint(column),0)/columns.length;
     };
     const { path, tip } = wireGeometry(from,to,anchor(from,ref.from),anchor(to,ref.to),
-      settings?.via,one ? null : child === ref.from);
+      settings?.via,one ? null : child === ref.from, layout.notation);
+    const domainColor = domains.get(domainOf(ref.from.table));
+    const wireColor = domainColor ? accentColor(domainColor, dark) : from.color;
     for (const d of tip ? [path,tip] : [path]) {
       // A Bézier segment lies within the bounds of its control points.
       const coordinates = d.match(/-?\d+(?:\.\d+)?(?:e[+-]?\d+)?/gi).map(Number);
       for (let i = 0; i < coordinates.length; i += 2) include(coordinates[i],coordinates[i+1]);
-      paths.push(`<path d="${d}" stroke="${escapeXML(from.color)}"/>`);
+      paths.push(`<path d="${d}" stroke="${escapeXML(wireColor)}"/>`);
+    }
+  }
+  const zones = [];
+  if (layout.domainZones && domains.size) {
+    const byDomain = new Map([...domains.keys()].map(d => [d, []]));
+    for (const table of doc.tables) {
+      const d = domainOf(table.name);
+      if (byDomain.has(d)) byDomain.get(d).push(cards.get("table:" + table.name));
+    }
+    for (const [d, list] of byDomain) {
+      if (!list.length) continue;
+      const zx = Math.min(...list.map(c => c.x)) - 22;
+      const zy = Math.min(...list.map(c => c.y)) - 34;
+      const zr = Math.max(...list.map(c => c.x + c.width)) + 22;
+      const zb = Math.max(...list.map(c => c.y + c.height)) + 22;
+      const zw = zr - zx, zh = zb - zy;
+      include(zx, zy); include(zr, zb);
+      const zc = accentColor(domains.get(d), dark);
+      zones.push(
+        rect(zx, zy, zw, zh, zc, ` rx="14" fill-opacity=".07" stroke="${escapeXML(zc)}" stroke-opacity=".35" stroke-dasharray="6 4"`),
+        label(d, zx + 14, zy + 20, 12, ` fill="${escapeXML(zc)}" font-weight="600"`)
+      );
     }
   }
   const x = Math.floor(left)-PADDING, y = Math.floor(top)-PADDING;
@@ -3007,10 +3539,11 @@ function buildSnapshot(doc, layout, style, view = {}) {
   const objects = cardOrder(doc,layout.stack).map(id => {
     const item = cards.get(id);
     const { width:w, height:h, color } = item;
-    const domainColor = !item.sticky && domains.get(domainOf(item.key));
+    const domainColor = !item.sticky && !item.enumName && domains.get(domainOf(item.key));
     const headerColor = domainColor ? accentColor(domainColor,dark) : color;
+    const kind = item.sticky ? "note" : item.enumName ? "enum" : "table";
     return [
-      `<g data-kind="${item.sticky ? "note" : "table"}" transform="translate(${item.x} ${item.y})">`,
+      `<g data-kind="${kind}" transform="translate(${item.x} ${item.y})">`,
       rect(0,0,w,h,card,` rx="9" stroke="${escapeXML(border)}"`),
       item.sticky ? rect(0,0,w,h,color,' rx="9" fill-opacity=".16"') : "",
       item.header ? rect(0,0,w,item.header,headerColor,' rx="9" fill-opacity=".18"') : "",
@@ -3018,11 +3551,25 @@ function buildSnapshot(doc, layout, style, view = {}) {
       ...item.body, "</g>"
     ].join("\n");
   });
+  const legend = [];
+  if (domains.size) {
+    const lw = Math.ceil(Math.max(...[...domains.keys()].map(n => measure(n, 11))) + 34);
+    const lh = domains.size * 20 + 10;
+    const lx = x + width - lw - 12, ly = y + 12;
+    legend.push(`<g transform="translate(${lx} ${ly})">`, rect(0, 0, lw, lh, card, ` rx="6" stroke="${escapeXML(border)}"`));
+    [...domains.entries()].forEach(([name, c], i) => {
+      const dy = 7 + i * 20;
+      legend.push(rect(8, dy + 3, 9, 9, accentColor(c, dark), ' rx="3"'));
+      legend.push(label(name, 23, dy + 11, 11));
+    });
+    legend.push("</g>");
+  }
   const svg = [
     `<svg xmlns="http://www.w3.org/2000/svg" width="${width}" height="${height}" viewBox="${x} ${y} ${width} ${height}" font-family="${escapeXML(font)}" fill="${escapeXML(text)}">`,
     rect(x,y,width,height,background),
+    ...zones,
     '<g fill="none" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">',
-    ...paths, "</g>", ...objects, "</svg>"
+    ...paths, "</g>", ...objects, ...legend, "</svg>"
   ].join("\n");
   return { svg, width, height };
 }
@@ -3165,6 +3712,36 @@ class CommentDialog extends Modal {
   }
 }
 
+class DefaultDialog extends Modal {
+  constructor(app, target, value, save) {
+    super(app);
+    Object.assign(this, { target, value, save });
+  }
+  onOpen() {
+    this.setTitle("Значение по умолчанию · " + this.target);
+    const form = element(this.contentEl, "form", "dbd-form");
+    const input = element(element(form, "label", "", "DEFAULT"), "input");
+    input.value = this.value;
+    input.placeholder = "'active', 0, true, current_timestamp";
+    element(form, "small", "", "Допустимы: 'текст', число, true, false, null или current_timestamp. Оставьте пустым, чтобы убрать.");
+    const message = element(form, "div", "dbd-message");
+    message.setAttribute("role", "alert");
+    element(form, "button", "mod-cta", "Сохранить").type = "submit";
+    form.onsubmit = e => {
+      e.preventDefault();
+      const value = input.value.trim();
+      if (value && !/^('(?:\\.|[^'\\])*'|-?\d+(?:\.\d+)?|true|false|null|current_timestamp)$/i.test(value)) {
+        message.textContent = "Проверьте формат DEFAULT.";
+        return;
+      }
+      this.close();
+      if (value !== this.value) this.save(value);
+    };
+    input.focus();
+    input.select();
+  }
+}
+
 class IndexDialog extends Modal {
   constructor(app, table, index, save) {
     super(app);
@@ -3197,9 +3774,9 @@ class IndexDialog extends Modal {
 }
 
 class CanvasPropertiesDialog extends Modal {
-  constructor(app, limits, domainColoring, save) {
+  constructor(app, limits, domainColoring, domainZones, notation, save) {
     super(app);
-    Object.assign(this, { limits, domainColoring, save });
+    Object.assign(this, { limits, domainColoring, domainZones, notation, save });
   }
   onOpen() {
     this.setTitle("Свойства холста");
@@ -3212,10 +3789,19 @@ class CanvasPropertiesDialog extends Modal {
     };
     const columns = count("Максимум видимых колонок", this.limits.columns);
     const indexes = count("Максимум видимых индексов", this.limits.indexes);
+    const notationSelect = element(element(form, "label", "", "Отображение связей"), "select");
+    for (const [val, txt] of [["arrows", "Стрелки (1 → N)"], ["crowsfoot", "Воронья лапка (Crow's Foot)"]]) {
+      element(notationSelect, "option", "", txt).value = val;
+    }
+    notationSelect.value = this.notation;
     const label = element(form, "label", "dbd-checkbox");
     const domain = element(label, "input");
     domain.type = "checkbox"; domain.checked = this.domainColoring;
     element(label, "span", "", "Раскрашивать по домену");
+    const zoneLabel = element(form, "label", "dbd-checkbox");
+    const zones = element(zoneLabel, "input");
+    zones.type = "checkbox"; zones.checked = this.domainZones;
+    element(zoneLabel, "span", "", "Показывать зоны доменов");
     const message = element(form, "div", "dbd-message");
     message.setAttribute("role", "alert");
     element(form, "button", "mod-cta", "Сохранить").type = "submit";
@@ -3224,7 +3810,9 @@ class CanvasPropertiesDialog extends Modal {
       try {
         const limits = readLimits({ columns:Number(columns.value), indexes:Number(indexes.value) });
         const domainColoring = domain.checked === this.domainColoring ? undefined : domain.checked;
-        this.save({ kind:"layout", limits, domainColoring });
+        const domainZones = zones.checked === this.domainZones ? undefined : zones.checked;
+        const notation = notationSelect.value === this.notation ? undefined : notationSelect.value;
+        this.save({ kind:"layout", limits, domainColoring, domainZones, notation });
         this.close();
       } catch (error) { message.textContent = error.message; }
     };
@@ -3345,19 +3933,21 @@ class ArrangeDialog extends Modal {
 class Surface {
   constructor(plugin, el, preview) {
     this.plugin = plugin; this.el = el; this.preview = preview;
-    this.history = []; this.revision = 0; this.camera = { x: 0, y: 0, z: 1 };
+    this.history = []; this.redoHistory = []; this.revision = 0; this.camera = { x: 0, y: 0, z: 1 };
     this.scroll = new Map();
     this.problemPanel = { open:false };
     this.filter = {};
+    this.viewState = { lod: "full" };
   }
   attach(path) {
     if (path !== this.path) {
-      this.history = []; this.snapshot = null;
+      this.history = []; this.redoHistory = []; this.snapshot = null;
       this.snapshotView = null;
       this.camera = { x: 0, y: 0, z: 1 };
       this.scroll = new Map();
       this.problemPanel = { open:false };
       this.filter = {};
+      this.viewState = { lod: "full" };
     }
     this.path = path;
     this.plugin.surfaces.add(this);
@@ -3379,7 +3969,9 @@ class Surface {
       const snap = await readPair(this.plugin.app.vault, file);
       if (id !== this.revision) return;
       if (!force && !focus && this.snapshot && same(this.snapshot, snap)) return;
-      if (this.history.length && !same(this.history.at(-1).after, snap)) this.history = [];
+      if (this.history.length && !same(this.history.at(-1).after, snap)) {
+        this.history = []; this.redoHistory = [];
+      }
       const initial = !this.snapshot;
       this.snapshot = snap;
       const doc = this.doc?.text === snap.text ? this.doc : parseNote(snap.text);
@@ -3391,9 +3983,12 @@ class Surface {
       this.dispose = renderCanvas(this.el, { doc, layout, camera: this.camera, scroll: this.scroll, title: file.basename, initial, focus,
         problemPanel: this.problemPanel,
         filter: this.filter,
+        viewState: this.viewState,
         setSnapshotView: read => { this.snapshotView = read; },
         onSnapshot: format => this.exportSnapshot(format),
+        onCopySnapshot: format => this.copySnapshot(format),
         canUndo: !!this.history.length, onUndo: () => this.undo(),
+        canRedo: !!this.redoHistory.length, onRedo: () => this.redo(),
         onToggleDots: () => this.plugin.toggleDots(),
         onOpen: () => this.plugin.openDiagram(file), onSource: () => this.plugin.source(file, doc.block.open.n),
         onEdit: this.preview ? null : (op, p, f, stickyText) => {
@@ -3415,8 +4010,15 @@ class Surface {
         },
         onProperties: save => {
           const path = file.path;
-          new CanvasPropertiesDialog(this.plugin.app, layout.limits, domainsEnabled(doc,layout), op => {
+          new CanvasPropertiesDialog(this.plugin.app, layout.limits, domainsEnabled(doc,layout), layout.domainZones, layout.notation, op => {
             if (this.path === path && this.plugin.surfaces.has(this)) save(op);
+          }).open();
+        },
+        onDefault: (target, current) => {
+          const label = target.table + "." + target.column;
+          const before = editBase;
+          new DefaultDialog(this.plugin.app, label, current, value => {
+            if (this.path === file.path) this.edit({ kind: "setDefault", ...target, value }, null, null, before);
           }).open();
         },
         onDomain: (table, save) => {
@@ -3501,6 +4103,22 @@ class Surface {
       if (saved) new Notice(format.toUpperCase() + " сохранён: " + saved);
     } catch (error) { new Notice("Не удалось экспортировать схему. " + error.message); }
   }
+  async copySnapshot(format) {
+    const path = this.path;
+    try {
+      await this.plugin.queue;
+      const file = this.plugin.app.vault.getAbstractFileByPath(path);
+      if (!(file instanceof TFile) || this.path !== path || !this.plugin.surfaces.has(this)) return;
+      await this.refresh();
+      const view = this.snapshotView?.();
+      if (!view || this.path !== path) return;
+      const data = await snapshotData(view.doc, view.layout, view.host, view, format);
+      const win = view.host.ownerDocument.defaultView;
+      if (format === "svg") await win.navigator.clipboard.writeText(data);
+      else await win.navigator.clipboard.write([new win.ClipboardItem({ "image/png": new win.Blob([data], { type: "image/png" }) })]);
+      new Notice(format.toUpperCase() + " скопирован в буфер обмена");
+    } catch (error) { new Notice("Не удалось скопировать схему. " + error.message); }
+  }
   edit(op, position, focus, before = this.snapshot, stickyText) {
     const path = this.path;
     let after;
@@ -3519,6 +4137,7 @@ class Surface {
     await this.commit(before, after);
     this.history.push({ before, after });
     if (this.history.length > 64) this.history.shift();
+    this.redoHistory = [];
     await this.refresh(focus, true);
   }
   undo() {
@@ -3529,6 +4148,19 @@ class Surface {
       if (this.path !== path) throw Error("Открыта другая схема.");
       await this.commit(step.after, step.before);
       this.history.pop();
+      this.redoHistory.push(step);
+      await this.refresh(null, true);
+    }, this);
+  }
+  redo() {
+    const step = this.redoHistory.at(-1);
+    if (!step) return;
+    const path = this.path;
+    this.plugin.enqueue(async () => {
+      if (this.path !== path) throw Error("Открыта другая схема.");
+      await this.commit(step.before, step.after);
+      this.redoHistory.pop();
+      this.history.push(step);
       await this.refresh(null, true);
     }, this);
   }

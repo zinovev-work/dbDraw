@@ -140,3 +140,12 @@ test("table, schema and index identifiers use dialect-aware quoting independentl
     assert.deepEqual(objects(restored),objects(original));
   }
 });
+
+test("Enum types export as CREATE TYPE in PostgreSQL and CHECK constraint in SQL Server", () => {
+  const doc = parseNote("~~~dbml\nEnum status {\n  pending\n  paid\n}\nTable orders {\n  id int [pk]\n  state status [not null]\n}\n~~~");
+  const pg = sqlExport(doc, "postgres");
+  assert.match(pg, /CREATE TYPE status AS ENUM \('pending', 'paid'\);/);
+  assert.match(pg, /state status NOT NULL/);
+  const ms = sqlExport(doc, "mssql");
+  assert.match(ms, /state nvarchar\(64\) NOT NULL CHECK \(state IN \(N'pending', N'paid'\)\)/);
+});

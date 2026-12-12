@@ -44,6 +44,12 @@ function sqlExport(doc, dialect) {
     keys.push(cols);
     oneKeys.get(from.table).push(cols);
   }
+  const enumMap = new Map((doc.enums ?? []).map(e => [e.name, e]));
+  if (!ms) {
+    for (const e of enumMap.values()) {
+      blocks.push("CREATE TYPE " + tableSQL(e.name) + " AS ENUM (" + e.values.map(v => str(v.name)).join(", ") + ");");
+    }
+  }
   for (const table of doc.tables) {
     const target = tableSQL(table.name);
     if (names.has(target)) throw Error("Повторное имя в SQL: " + target);
@@ -57,8 +63,12 @@ function sqlExport(doc, dialect) {
       const one = oneKeys.get(table.name).some(key => key.length === 1 && key[0] === col.name);
       if (keys.has("null") && (isPrimary || keys.has("not null"))) throw Error("Противоречивый NULL у " + table.name + "." + col.name);
       let type;
-      try { type = typeSQL(col.type, dialect); }
-      catch (err) { throw Error(table.name + "." + col.name + " — " + err.message); }
+      const enumDef = enumMap.get(col.type.replace(/^"(.*)"$/, "$1"));
+      if (enumDef) type = ms ? "nvarchar(64)" : tableSQL(enumDef.name);
+      else {
+        try { type = typeSQL(col.type, dialect); }
+        catch (err) { throw Error(table.name + "." + col.name + " — " + err.message); }
+      }
       const serial = /^(?:big|small)?serial$/i.test(col.type);
       const increment = keys.has("increment") || (serial && ms);
       if (increment && !/^(?:smallint|int|integer|bigint|int[248])$/.test(type) &&
@@ -78,6 +88,7 @@ function sqlExport(doc, dialect) {
         def += " DEFAULT " + (booleanDefault ? (value === "1" ? "TRUE" : "FALSE") : value);
       }
       if (keys.has("unique") || one) def += " UNIQUE";
+      if (enumDef && ms) def += " CHECK (" + ident(col.name) + " IN (" + enumDef.values.map(v => str(v.name)).join(", ") + "))";
       defs.push(def);
       description(table.name, col.name, col.note?.text);
     }

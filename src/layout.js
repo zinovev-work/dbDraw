@@ -9,7 +9,7 @@ const DARK_PALETTE = ["#8a99ce", "#679d90", "#bf9677", "#ae90bf", "#c38b98", "#8
 const darkAccents = new Map(PALETTE.map((color, i) => [color, DARK_PALETTE[i]]));
 darkAccents.set(STICKY_COLOR, "#b6a260");
 const accentColor = (color, dark) => dark ? darkAccents.get(color.toLowerCase()) ?? color : color;
-const WIDTH = 272, HEAD = 46, ROW = 32, FOOT = 33;
+const WIDTH = 272, HEAD = 46, ROW = 32, FOOT = 33, GRID = 16;
 const DEFAULT_LIMITS = { columns: 10, indexes: 5 };
 function domainsEnabled(doc, layout) {
   return layout.domainColoring?.enabled ?? doc.tables.some(table => domainOf(table.name) !== "");
@@ -47,35 +47,44 @@ function decodeLayout(raw) {
   if (domainColoring !== undefined && (domainColoring?.mode !== "domain" || typeof domainColoring.enabled !== "boolean")) {
     throw Error("Неверные настройки раскраски по домену.");
   }
-  return { tables: readPositions(data.tables), notes: readPositions(data.notes ?? {}), stack,
-    wires:readWires(data.wires), limits:readLimits(data.limits),
+  const notation = data.notation ?? "arrows";
+  if (!["arrows", "crowsfoot"].includes(notation)) throw Error("Неверный стиль линий в файле раскладки.");
+  const domainZones = data.domainZones ?? false;
+  if (typeof domainZones !== "boolean") throw Error("Неверные настройки зон доменов.");
+  return { tables: readPositions(data.tables), notes: readPositions(data.notes ?? {}), enums: readPositions(data.enums ?? {}), stack,
+    wires:readWires(data.wires), limits:readLimits(data.limits), notation, domainZones,
     domainColoring:domainColoring && { enabled:domainColoring.enabled, mode:domainColoring.mode } };
 }
 // Back to front. Objects added in the Markdown source appear above the saved cards.
 function cardOrder(doc, stack) {
-  const remaining = new Set([...doc.tables.map(t => "table:" + t.name), ...doc.notes.map(n => "note:" + n.id)]);
+  const remaining = new Set([
+    ...doc.tables.map(t => "table:" + t.name),
+    ...(doc.enums ?? []).map(e => "enum:" + e.name),
+    ...doc.notes.map(n => "note:" + n.id)
+  ]);
   return [...stack.filter(key => remaining.delete(key)), ...remaining];
 }
 function positions(doc, manual, sizes) {
   const map = new Map();
   let x = 48, y = 48, maxHeight = 0;
-  for (const [i, item] of [...doc.tables, ...doc.notes].entries()) {
+  for (const [i, item] of [...doc.tables, ...doc.notes, ...(doc.enums ?? [])].entries()) {
     const sticky = item.id !== undefined;
-    const key = sticky ? item : item.name;
+    const isEnum = !sticky && item.values !== undefined;
+    const key = sticky || isEnum ? item : item.name;
     if (i && i % 3 === 0) { x = 48; y += maxHeight + 70; maxHeight = 0; }
-    const height = sizes?.[i]?.height ?? (sticky ? 100 : HEAD + FOOT + item.columns.length * ROW);
+    const height = sizes?.[i]?.height ?? (sticky ? 100 : isEnum ? HEAD + item.values.length * 24 + 12 : HEAD + FOOT + item.columns.length * ROW);
     maxHeight = Math.max(maxHeight, height);
-    const saved = sticky ? manual.notes[item.id] : manual.tables[item.name];
+    const saved = sticky ? manual.notes[item.id] : isEnum ? manual.enums?.[item.name] : manual.tables[item.name];
     map.set(key, saved || { x, y, color: sticky ? STICKY_COLOR : PALETTE[i % PALETTE.length] });
     x += (sizes?.[i]?.width || WIDTH) + 105;
   }
   return map;
 }
 function layoutChange(raw, doc, op, position) {
-  const groups = decodeLayout(raw), sticky = op.noteId !== undefined;
-  const layout = sticky ? groups.notes : groups.tables;
-  const name = op.noteId ?? (op.kind === "addTable" ? op.name : op.table);
-  const key = (sticky ? "note:" : "table:") + name;
+  const groups = decodeLayout(raw), sticky = op.noteId !== undefined, isEnum = op.enumName !== undefined;
+  const layout = sticky ? groups.notes : isEnum ? groups.enums : groups.tables;
+  const name = op.noteId ?? op.enumName ?? (op.kind === "addTable" ? op.name : op.table);
+  const key = (sticky ? "note:" : isEnum ? "enum:" : "table:") + name;
   let wires = editWires(groups.wires, op);
   const wiresChanged = wires !== groups.wires;
   if (op.kind === "layout" && op.arrangement) {
@@ -92,12 +101,19 @@ function layoutChange(raw, doc, op, position) {
       const dy = ((from?.dy ?? 0) + (to?.dy ?? 0))/2;
       return { ...wire, via:{ x:wire.via.x+dx, y:wire.via.y+dy } };
     });
-  } else if (op.kind === "layout" && (op.limits || op.domainColoring !== undefined)) {
+  } else if (op.kind === "layout" && (op.limits || op.domainColoring !== undefined || op.notation !== undefined || op.domainZones !== undefined)) {
     const limits = op.limits ? readLimits(op.limits) : groups.limits;
+    const notation = op.notation ?? groups.notation;
+    const domainZones = op.domainZones ?? groups.domainZones;
+    if (!["arrows", "crowsfoot"].includes(notation)) throw Error("Неверный стиль линий.");
     const sameLimits = limits.columns === groups.limits.columns && limits.indexes === groups.limits.indexes;
     const sameColoring = op.domainColoring === undefined || op.domainColoring === groups.domainColoring?.enabled;
-    if (sameLimits && sameColoring) return raw;
+    const sameNotation = notation === groups.notation;
+    const sameZones = domainZones === groups.domainZones;
+    if (sameLimits && sameColoring && sameNotation && sameZones) return raw;
     groups.limits = limits;
+    groups.notation = notation;
+    groups.domainZones = domainZones;
     if (!sameColoring) groups.domainColoring = { enabled:op.domainColoring, mode:"domain" };
   } else if (op.kind === "layout" && op.layer) {
     const order = cardOrder(doc, groups.stack);
@@ -130,11 +146,14 @@ function layoutChange(raw, doc, op, position) {
   }
   const data = { version: 1, tables: groups.tables };
   if (Object.keys(groups.notes).length) data.notes = groups.notes;
+  if (Object.keys(groups.enums).length) data.enums = groups.enums;
   if (groups.stack.length) data.stack = groups.stack;
   if (wires.length) data.wires = wires;
   if (groups.limits.columns !== DEFAULT_LIMITS.columns || groups.limits.indexes !== DEFAULT_LIMITS.indexes) data.limits = groups.limits;
+  if (groups.notation !== "arrows") data.notation = groups.notation;
+  if (groups.domainZones) data.domainZones = true;
   if (groups.domainColoring !== undefined) data.domainColoring = groups.domainColoring;
   return JSON.stringify(data, null, 2) + "\n";
 }
-module.exports = { WIDTH, HEAD, ROW, FOOT, PALETTE, STICKY_COLOR, accentColor, domainsEnabled, domainPalette, readLimits, decodeLayout, cardOrder, positions, layoutChange };
+module.exports = { WIDTH, HEAD, ROW, FOOT, GRID, PALETTE, STICKY_COLOR, accentColor, domainsEnabled, domainPalette, readLimits, decodeLayout, cardOrder, positions, layoutChange };
 

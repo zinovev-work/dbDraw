@@ -9,6 +9,8 @@ const { readIndex, validateIndex, keyColumns } = require("./indexes");
 const sqlType = '(?:"[^"\\r\\n]+"|[\\p{L}_][\\p{L}\\p{N}_.$]*(?:\\([\\d\\s,]+\\))?(?:\\[\\])*)';
 const rx = (source, flags = "") => new RegExp(source, "dui" + flags);
 const tableLine = rx("^\\s*Table\\s+(" + tableIdent + ")(?:\\s*\\[\\s*(pk)\\s*\\])?\\s*\\{\\s*$");
+const enumLine = rx("^\\s*Enum\\s+(" + tableIdent + ")\\s*\\{\\s*$");
+const enumValueLine = rx("^\\s*(" + ident + ")(?:\\s*\\[(.*)\\])?\\s*$");
 const colLine = rx("^(\\s*)(" + ident + ")\\s+(" + sqlType + ")(?:\\s*\\[(.*)\\])?\\s*$");
 const noteSetting = /^\s*note\s*:\s*('(?:\\.|[^'\\])*')\s*$/di;
 const endpoint = "(" + tableIdent + ")\\s*\\.\\s*(" + "(?:" + ident + "|\\(\\s*" + columnList + "\\s*\\)))";
@@ -101,13 +103,33 @@ function relation(left, op, right, line, opSpan, attr) {
 function parseNote(text) {
   const lines = linesOf(text);
   const block = blockOf(lines);
-  const tables = [], refs = [], notes = [];
-  let table;
+  const tables = [], refs = [], notes = [], enums = [];
+  let table, currentEnum;
   for (let i = block.open.n; i < block.close.n - 1; i++) {
     const line = lines[i];
     const code = stripComment(line.raw);
     if (!code.trim()) continue;
     const fail = msg => { throw new DiagramError(line.n, msg); };
+    if (currentEnum) {
+      if (code.trim() === "}") {
+        if (!currentEnum.values.length) fail("Добавьте хотя бы одно значение в Enum " + currentEnum.name + ".");
+        currentEnum.close = line;
+        currentEnum = null;
+        continue;
+      }
+      const ev = enumValueLine.exec(code);
+      if (!ev) fail("Ожидалось значение перечисления Enum.");
+      const valName = unquote(ev[1]);
+      if (currentEnum.values.some(v => v.name === valName)) fail("Повторное значение в Enum: " + valName);
+      let note;
+      if (ev[2] !== undefined) {
+        const mNote = noteSetting.exec(ev[2]);
+        if (!mNote) fail("В Enum поддерживается только параметр note.");
+        note = readNote(mNote, line.start + ev.indices[2][0]);
+      }
+      currentEnum.values.push({ name: valName, note, line });
+      continue;
+    }
     if (!table) {
       if (/^\s*Note\b/i.test(code)) {
         const sticky = readSticky(lines, i, block.close.n - 1, code, fail);
@@ -115,6 +137,14 @@ function parseNote(text) {
         if (notes.some(n => n.id === sticky.note.id)) fail("Повторный идентификатор заметки.");
         notes.push(sticky.note);
         i = sticky.index;
+        continue;
+      }
+      const em = enumLine.exec(code);
+      if (em) {
+        const name = readTableName(em[1]);
+        if (enums.some(e => e.name === name)) fail("Повторное имя Enum " + name);
+        currentEnum = { name, line, values: [] };
+        enums.push(currentEnum);
         continue;
       }
       const m = tableLine.exec(code);
@@ -192,6 +222,7 @@ function parseNote(text) {
         const match = /^default\s*:\s*('(?:\\.|[^'\\])*'|-?\d+(?:\.\d+)?|true|false|null|current_timestamp)$/i.exec(value);
         if (!match || col.default !== undefined) fail("Проверьте DEFAULT колонки.");
         col.default = match[1];
+        col.defaultAttr = attr;
       } else if (r) {
         refs.push(relation({ table: table.name, column: name }, r[1], point(r, 2, start), line, span(r, 1, start), attr));
       } else {
@@ -203,8 +234,9 @@ function parseNote(text) {
     }
     if (!col.attrs.length) fail("Проверьте список параметров колонки.");
   }
+  if (currentEnum) throw new DiagramError(currentEnum.line.n, "Закройте Enum " + currentEnum.name + " символом }.");
   if (table) throw new DiagramError(table.line.n, "Закройте таблицу " + table.name + " символом }.");
-  const doc = { text, block, tables, refs, notes, eol: text.slice(block.open.start, block.open.end).endsWith("\r\n") ? "\r\n" : "\n" };
+  const doc = { text, block, tables, refs, notes, enums, eol: text.slice(block.open.start, block.open.end).endsWith("\r\n") ? "\r\n" : "\n" };
   const references = inspectReferences(doc);
   doc.validRefs = references.valid;
   doc.diagnostics = validate(doc,references);

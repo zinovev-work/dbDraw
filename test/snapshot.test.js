@@ -77,3 +77,34 @@ test("snapshot bounds always include the canvas origin and 40px padding", () => 
   assert.match(empty.svg,/viewBox="-40 -40 80 80"/);
   assert.doesNotMatch(empty.svg,/data-kind=/);
 });
+
+test("snapshot renders defaults, domain zones, enums, legend and crowsfoot notation", () => {
+  const rich = parseNote(`~~~dbml
+Table sales.orders {
+  id bigint [pk, increment]
+  status order_status [default: 'pending']
+}
+Table crm.users {
+  id bigint [pk]
+}
+Ref: sales.orders.id > crm.users.id
+Enum order_status {
+  pending
+  paid
+}
+~~~`);
+  const richLayout = decode({
+    version: 1,
+    tables: { "sales.orders": { x: 40, y: 40, color: PALETTE[0] }, "crm.users": { x: 420, y: 40, color: PALETTE[1] } },
+    enums: { order_status: { x: 40, y: 280, color: PALETTE[2] } },
+    notation: "crowsfoot",
+    domainZones: true
+  });
+  const { svg } = buildSnapshot(rich, richLayout, style);
+  assert.match(svg, /data-kind="enum"/);
+  assert.match(svg, /default: &apos;pending&apos;/);
+  assert.match(svg, />AI</);
+  assert.match(svg, /stroke-dasharray="6 4"/);
+  assert.match(svg, />crm</);
+  assert.match(svg, />sales</);
+});

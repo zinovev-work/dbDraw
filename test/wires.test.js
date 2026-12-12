@@ -5,7 +5,7 @@ const assert = require("node:assert/strict");
 const { parseNote, uniqueColumns } = require("../src/schema");
 const { decodeLayout } = require("../src/layout");
 const { derive } = require("../src/storage");
-const { inferredReverse, wirePath } = require("../src/wires");
+const { inferredReverse, wirePath, wireGeometry } = require("../src/wires");
 
 const source = `~~~dbml
 Table operations {
@@ -57,4 +57,12 @@ test("moving the many side, renaming, and removing a relationship preserve the m
   assert.deepEqual(decodeLayout(derive(auto, {kind:"route", ...ends}).raw).wires, []);
   assert.deepEqual(decodeLayout(derive(forced, {kind:"unlink", ...child}).raw).wires, []);
   assert.ok(wirePath({x:10,y:40}, {x:350,y:40}, true, false, via).includes(", 210 -100 C "));
+});
+
+test("crowsfoot notation renders one-to-one bars and one-to-many prongs", () => {
+  const from = { x: 0, width: 200 }, to = { x: 350, width: 200 };
+  const oneToOne = wireGeometry(from, to, 40, 80, null, null, "crowsfoot");
+  assert.match(oneToOne.tip, /^M 207 35 L 207 45 M 343 75 L 343 85$/);
+  const oneToMany = wireGeometry(from, to, 40, 80, null, true, "crowsfoot");
+  assert.match(oneToMany.tip, /M 210 40 L 200 35.*M 343 75 L 343 85/);
 });

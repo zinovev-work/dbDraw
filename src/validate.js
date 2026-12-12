@@ -44,7 +44,7 @@ function validate(doc, references = inspectReferences(doc)) {
       const message = columns.length === 1
         ? `Внешний ключ «${table.name}.${columns[0]}» не является первой колонкой ни одного индекса.`
         : `Для внешнего ключа «${table.name}.(${columns.join(", ")})» нужен индекс с этими первыми колонками в том же порядке.`;
-      for (const column of present) issues.push({ level:"warn", code:"unindexed-foreign-key", table:table.name,column,message });
+      for (const column of present) issues.push({ level:"warn", code:"unindexed-foreign-key", table:table.name, column, columns, message });
     }
   }
   return issues;

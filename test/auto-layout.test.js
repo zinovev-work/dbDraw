@@ -88,3 +88,11 @@ test("a concurrent edit of DBML during a layout write rolls back the arrangement
   assert.equal(edits.get(layoutFile),before.raw);
   assert.equal(edits.get(file),text + "\nВнешняя правка");
 });
+
+test("barycenter pass reorders layers to avoid edge crossings", () => {
+  const plan = tableLayers(
+    names("A", "B", "X", "Y"),
+    [edge("A", "Y"), edge("B", "X")]
+  );
+  assert.deepEqual(plan.layers, [["A", "B"], ["Y", "X"]]);
+});

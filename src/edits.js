@@ -20,7 +20,7 @@ function applyEdit(doc, op) {
   const table = tables.find(t => t.name === op.table);
   const col = table?.columns.find(c => c.name === op.column);
   if (op.kind !== "addTable" && !table) throw Error("Таблица была изменена.");
-  if ((op.column !== undefined || ["renameColumn", "setType", "toggle", "dropColumn", "link"].includes(op.kind)) && !col) {
+  if ((op.column !== undefined || ["renameColumn", "setType", "toggle", "setDefault", "moveColumn", "dropColumn", "link"].includes(op.kind)) && !col) {
     throw Error("Колонка была изменена.");
   }
   const encode = (name, range) => writeName(name, text[range[0]] === '"');
@@ -140,13 +140,36 @@ function applyEdit(doc, op) {
     case "setType":
       put(col.typeSpan, validType(op.type));
       break;
+    case "moveColumn": {
+      const idx = table.columns.indexOf(col);
+      const nextIdx = idx + (op.direction > 0 ? 1 : -1);
+      if (nextIdx < 0 || nextIdx >= table.columns.length) break;
+      const other = table.columns[nextIdx];
+      put([col.line.start, col.line.end], text.slice(other.line.start, other.line.end));
+      put([other.line.start, other.line.end], text.slice(col.line.start, col.line.end));
+      break;
+    }
     case "toggle": {
-      if (!["pk", "not null", "unique"].includes(op.key)) throw Error("Неизвестное ограничение.");
+      if (!["pk", "not null", "unique", "increment"].includes(op.key)) throw Error("Неизвестное ограничение.");
       const existing = col.attrs.find(a => a.key === op.key);
       const nullable = col.attrs.find(a => a.key === "null");
       if (existing) removeAttr(col, existing);
       else if (nullable && op.key === "not null") put(nullable.range, "not null");
       else addAttr(col, op.key);
+      break;
+    }
+    case "setDefault": {
+      const value = op.value.trim();
+      if (!value) {
+        if (col.defaultAttr) removeAttr(col, col.defaultAttr);
+        break;
+      }
+      if (!/^('(?:\\.|[^'\\])*'|-?\d+(?:\.\d+)?|true|false|null|current_timestamp)$/i.test(value)) {
+        throw Error("Проверьте DEFAULT. Допустимы: 'текст', число, true, false, null или current_timestamp.");
+      }
+      const next = "default: " + value;
+      if (col.defaultAttr) put(col.defaultAttr.range, next);
+      else addAttr(col, next);
       break;
     }
     case "link": {

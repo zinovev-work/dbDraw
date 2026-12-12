@@ -171,7 +171,7 @@ function relationViews(doc, layout, unique, groups = keyGroups(doc)) {
   });
 }
 
-function wireGeometry(from, to, fromY, toY, via, arrowAtStart) {
+function wireGeometry(from, to, fromY, toY, via, arrowAtStart, notation = "arrows") {
   const stacked = from.x + from.width + 20 > to.x && to.x + to.width + 20 > from.x;
   const autoRight = stacked || from.x <= to.x;
   const side = (card, fallback) => {
@@ -182,6 +182,20 @@ function wireGeometry(from, to, fromY, toY, via, arrowAtStart) {
   const a = { x:from.x + (right ? from.width : 0), y:fromY };
   const b = { x:to.x + (destRight ? to.width : 0), y:toY };
   const path = wirePath(a,b,right,destRight,via);
+  if (notation === "crowsfoot") {
+    const oneBar = (pt, outRight) => {
+      const x = pt.x + (outRight ? 7 : -7);
+      return `M ${x} ${pt.y - 5} L ${x} ${pt.y + 5}`;
+    };
+    const manyFoot = (pt, outRight) => {
+      const stem = pt.x + (outRight ? 10 : -10);
+      return `M ${stem} ${pt.y} L ${pt.x} ${pt.y - 5} M ${stem} ${pt.y} L ${pt.x} ${pt.y + 5} M ${stem} ${pt.y - 4} L ${stem} ${pt.y + 4}`;
+    };
+    if (arrowAtStart === null) return { path, tip: oneBar(a, right) + " " + oneBar(b, destRight) };
+    const manyEnd = arrowAtStart ? [a, right] : [b, destRight];
+    const oneEnd = arrowAtStart ? [b, destRight] : [a, right];
+    return { path, tip: manyFoot(...manyEnd) + " " + oneBar(...oneEnd) };
+  }
   if (arrowAtStart === null) return { path };
   const tip = arrowAtStart ? a : b;
   const tailX = tip.x + ((arrowAtStart ? right : destRight) ? 8 : -8);

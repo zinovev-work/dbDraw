@@ -75,6 +75,36 @@ class CommentDialog extends Modal {
   }
 }
 
+class DefaultDialog extends Modal {
+  constructor(app, target, value, save) {
+    super(app);
+    Object.assign(this, { target, value, save });
+  }
+  onOpen() {
+    this.setTitle("Значение по умолчанию · " + this.target);
+    const form = element(this.contentEl, "form", "dbd-form");
+    const input = element(element(form, "label", "", "DEFAULT"), "input");
+    input.value = this.value;
+    input.placeholder = "'active', 0, true, current_timestamp";
+    element(form, "small", "", "Допустимы: 'текст', число, true, false, null или current_timestamp. Оставьте пустым, чтобы убрать.");
+    const message = element(form, "div", "dbd-message");
+    message.setAttribute("role", "alert");
+    element(form, "button", "mod-cta", "Сохранить").type = "submit";
+    form.onsubmit = e => {
+      e.preventDefault();
+      const value = input.value.trim();
+      if (value && !/^('(?:\\.|[^'\\])*'|-?\d+(?:\.\d+)?|true|false|null|current_timestamp)$/i.test(value)) {
+        message.textContent = "Проверьте формат DEFAULT.";
+        return;
+      }
+      this.close();
+      if (value !== this.value) this.save(value);
+    };
+    input.focus();
+    input.select();
+  }
+}
+
 class IndexDialog extends Modal {
   constructor(app, table, index, save) {
     super(app);
@@ -107,9 +137,9 @@ class IndexDialog extends Modal {
 }
 
 class CanvasPropertiesDialog extends Modal {
-  constructor(app, limits, domainColoring, save) {
+  constructor(app, limits, domainColoring, domainZones, notation, save) {
     super(app);
-    Object.assign(this, { limits, domainColoring, save });
+    Object.assign(this, { limits, domainColoring, domainZones, notation, save });
   }
   onOpen() {
     this.setTitle("Свойства холста");
@@ -122,10 +152,19 @@ class CanvasPropertiesDialog extends Modal {
     };
     const columns = count("Максимум видимых колонок", this.limits.columns);
     const indexes = count("Максимум видимых индексов", this.limits.indexes);
+    const notationSelect = element(element(form, "label", "", "Отображение связей"), "select");
+    for (const [val, txt] of [["arrows", "Стрелки (1 → N)"], ["crowsfoot", "Воронья лапка (Crow's Foot)"]]) {
+      element(notationSelect, "option", "", txt).value = val;
+    }
+    notationSelect.value = this.notation;
     const label = element(form, "label", "dbd-checkbox");
     const domain = element(label, "input");
     domain.type = "checkbox"; domain.checked = this.domainColoring;
     element(label, "span", "", "Раскрашивать по домену");
+    const zoneLabel = element(form, "label", "dbd-checkbox");
+    const zones = element(zoneLabel, "input");
+    zones.type = "checkbox"; zones.checked = this.domainZones;
+    element(zoneLabel, "span", "", "Показывать зоны доменов");
     const message = element(form, "div", "dbd-message");
     message.setAttribute("role", "alert");
     element(form, "button", "mod-cta", "Сохранить").type = "submit";
@@ -134,7 +173,9 @@ class CanvasPropertiesDialog extends Modal {
       try {
         const limits = readLimits({ columns:Number(columns.value), indexes:Number(indexes.value) });
         const domainColoring = domain.checked === this.domainColoring ? undefined : domain.checked;
-        this.save({ kind:"layout", limits, domainColoring });
+        const domainZones = zones.checked === this.domainZones ? undefined : zones.checked;
+        const notation = notationSelect.value === this.notation ? undefined : notationSelect.value;
+        this.save({ kind:"layout", limits, domainColoring, domainZones, notation });
         this.close();
       } catch (error) { message.textContent = error.message; }
     };
@@ -255,19 +296,21 @@ class ArrangeDialog extends Modal {
 class Surface {
   constructor(plugin, el, preview) {
     this.plugin = plugin; this.el = el; this.preview = preview;
-    this.history = []; this.revision = 0; this.camera = { x: 0, y: 0, z: 1 };
+    this.history = []; this.redoHistory = []; this.revision = 0; this.camera = { x: 0, y: 0, z: 1 };
     this.scroll = new Map();
     this.problemPanel = { open:false };
     this.filter = {};
+    this.viewState = { lod: "full" };
   }
   attach(path) {
     if (path !== this.path) {
-      this.history = []; this.snapshot = null;
+      this.history = []; this.redoHistory = []; this.snapshot = null;
       this.snapshotView = null;
       this.camera = { x: 0, y: 0, z: 1 };
       this.scroll = new Map();
       this.problemPanel = { open:false };
       this.filter = {};
+      this.viewState = { lod: "full" };
     }
     this.path = path;
     this.plugin.surfaces.add(this);
@@ -289,7 +332,9 @@ class Surface {
       const snap = await readPair(this.plugin.app.vault, file);
       if (id !== this.revision) return;
       if (!force && !focus && this.snapshot && same(this.snapshot, snap)) return;
-      if (this.history.length && !same(this.history.at(-1).after, snap)) this.history = [];
+      if (this.history.length && !same(this.history.at(-1).after, snap)) {
+        this.history = []; this.redoHistory = [];
+      }
       const initial = !this.snapshot;
       this.snapshot = snap;
       const doc = this.doc?.text === snap.text ? this.doc : parseNote(snap.text);
@@ -301,9 +346,12 @@ class Surface {
       this.dispose = renderCanvas(this.el, { doc, layout, camera: this.camera, scroll: this.scroll, title: file.basename, initial, focus,
         problemPanel: this.problemPanel,
         filter: this.filter,
+        viewState: this.viewState,
         setSnapshotView: read => { this.snapshotView = read; },
         onSnapshot: format => this.exportSnapshot(format),
+        onCopySnapshot: format => this.copySnapshot(format),
         canUndo: !!this.history.length, onUndo: () => this.undo(),
+        canRedo: !!this.redoHistory.length, onRedo: () => this.redo(),
         onToggleDots: () => this.plugin.toggleDots(),
         onOpen: () => this.plugin.openDiagram(file), onSource: () => this.plugin.source(file, doc.block.open.n),
         onEdit: this.preview ? null : (op, p, f, stickyText) => {
@@ -325,8 +373,15 @@ class Surface {
         },
         onProperties: save => {
           const path = file.path;
-          new CanvasPropertiesDialog(this.plugin.app, layout.limits, domainsEnabled(doc,layout), op => {
+          new CanvasPropertiesDialog(this.plugin.app, layout.limits, domainsEnabled(doc,layout), layout.domainZones, layout.notation, op => {
             if (this.path === path && this.plugin.surfaces.has(this)) save(op);
+          }).open();
+        },
+        onDefault: (target, current) => {
+          const label = target.table + "." + target.column;
+          const before = editBase;
+          new DefaultDialog(this.plugin.app, label, current, value => {
+            if (this.path === file.path) this.edit({ kind: "setDefault", ...target, value }, null, null, before);
           }).open();
         },
         onDomain: (table, save) => {
@@ -411,6 +466,22 @@ class Surface {
       if (saved) new Notice(format.toUpperCase() + " сохранён: " + saved);
     } catch (error) { new Notice("Не удалось экспортировать схему. " + error.message); }
   }
+  async copySnapshot(format) {
+    const path = this.path;
+    try {
+      await this.plugin.queue;
+      const file = this.plugin.app.vault.getAbstractFileByPath(path);
+      if (!(file instanceof TFile) || this.path !== path || !this.plugin.surfaces.has(this)) return;
+      await this.refresh();
+      const view = this.snapshotView?.();
+      if (!view || this.path !== path) return;
+      const data = await snapshotData(view.doc, view.layout, view.host, view, format);
+      const win = view.host.ownerDocument.defaultView;
+      if (format === "svg") await win.navigator.clipboard.writeText(data);
+      else await win.navigator.clipboard.write([new win.ClipboardItem({ "image/png": new win.Blob([data], { type: "image/png" }) })]);
+      new Notice(format.toUpperCase() + " скопирован в буфер обмена");
+    } catch (error) { new Notice("Не удалось скопировать схему. " + error.message); }
+  }
   edit(op, position, focus, before = this.snapshot, stickyText) {
     const path = this.path;
     let after;
@@ -429,6 +500,7 @@ class Surface {
     await this.commit(before, after);
     this.history.push({ before, after });
     if (this.history.length > 64) this.history.shift();
+    this.redoHistory = [];
     await this.refresh(focus, true);
   }
   undo() {
@@ -439,6 +511,19 @@ class Surface {
       if (this.path !== path) throw Error("Открыта другая схема.");
       await this.commit(step.after, step.before);
       this.history.pop();
+      this.redoHistory.push(step);
+      await this.refresh(null, true);
+    }, this);
+  }
+  redo() {
+    const step = this.redoHistory.at(-1);
+    if (!step) return;
+    const path = this.path;
+    this.plugin.enqueue(async () => {
+      if (this.path !== path) throw Error("Открыта другая схема.");
+      await this.commit(step.before, step.after);
+      this.redoHistory.pop();
+      this.history.push(step);
       await this.refresh(null, true);
     }, this);
   }
